@@ -34,6 +34,7 @@ struct MediaSource: Identifiable, Codable, Hashable {
     var userAgent: String
     var referer: String
     var enableHLSAdClean: Bool
+    var autoSkipIntroSeconds: Int
     var isBuiltIn: Bool
     var createdAt: Date
 
@@ -46,6 +47,7 @@ struct MediaSource: Identifiable, Codable, Hashable {
         userAgent: String = "",
         referer: String = "",
         enableHLSAdClean: Bool = true,
+        autoSkipIntroSeconds: Int = 0,
         isBuiltIn: Bool = false,
         createdAt: Date = Date()
     ) {
@@ -57,8 +59,29 @@ struct MediaSource: Identifiable, Codable, Hashable {
         self.userAgent = userAgent
         self.referer = referer
         self.enableHLSAdClean = enableHLSAdClean
+        self.autoSkipIntroSeconds = max(0, autoSkipIntroSeconds)
         self.isBuiltIn = isBuiltIn
         self.createdAt = createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, type, url, isEnabled, userAgent, referer
+        case enableHLSAdClean, autoSkipIntroSeconds, isBuiltIn, createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        type = try container.decode(SourceType.self, forKey: .type)
+        url = try container.decode(String.self, forKey: .url)
+        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        userAgent = try container.decodeIfPresent(String.self, forKey: .userAgent) ?? ""
+        referer = try container.decodeIfPresent(String.self, forKey: .referer) ?? ""
+        enableHLSAdClean = try container.decodeIfPresent(Bool.self, forKey: .enableHLSAdClean) ?? true
+        autoSkipIntroSeconds = max(0, try container.decodeIfPresent(Int.self, forKey: .autoSkipIntroSeconds) ?? 0)
+        isBuiltIn = try container.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     }
 
     var customHeaders: [String: String] {
@@ -161,6 +184,69 @@ struct VodItem: Identifiable, Codable, Hashable {
     var playSources: [VodPlaySource]
     var headers: [String: String]
     var enableHLSAdClean: Bool
+    var autoSkipIntroSeconds: Int
+
+    init(
+        id: String,
+        vodId: String,
+        sourceId: UUID,
+        sourceName: String,
+        title: String,
+        coverURL: String?,
+        typeName: String,
+        remarks: String,
+        updateTime: String,
+        year: String,
+        area: String,
+        summary: String,
+        playSources: [VodPlaySource],
+        headers: [String: String],
+        enableHLSAdClean: Bool,
+        autoSkipIntroSeconds: Int = 0
+    ) {
+        self.id = id
+        self.vodId = vodId
+        self.sourceId = sourceId
+        self.sourceName = sourceName
+        self.title = title
+        self.coverURL = coverURL
+        self.typeName = typeName
+        self.remarks = remarks
+        self.updateTime = updateTime
+        self.year = year
+        self.area = area
+        self.summary = summary
+        self.playSources = playSources
+        self.headers = headers
+        self.enableHLSAdClean = enableHLSAdClean
+        self.autoSkipIntroSeconds = max(0, autoSkipIntroSeconds)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, vodId, sourceId, sourceName, title, coverURL
+        case typeName, remarks, updateTime, year, area, summary
+        case playSources, headers, enableHLSAdClean, autoSkipIntroSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        vodId = try container.decode(String.self, forKey: .vodId)
+        sourceId = try container.decode(UUID.self, forKey: .sourceId)
+        sourceName = try container.decode(String.self, forKey: .sourceName)
+        title = try container.decode(String.self, forKey: .title)
+        coverURL = try container.decodeIfPresent(String.self, forKey: .coverURL)
+        typeName = try container.decodeIfPresent(String.self, forKey: .typeName) ?? ""
+        remarks = try container.decodeIfPresent(String.self, forKey: .remarks) ?? ""
+        updateTime = try container.decodeIfPresent(String.self, forKey: .updateTime) ?? ""
+        year = try container.decodeIfPresent(String.self, forKey: .year) ?? ""
+        area = try container.decodeIfPresent(String.self, forKey: .area) ?? ""
+        summary = try container.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        playSources = try container.decodeIfPresent([VodPlaySource].self, forKey: .playSources) ?? []
+        headers = try container.decodeIfPresent([String: String].self, forKey: .headers) ?? [:]
+        enableHLSAdClean = try container.decodeIfPresent(Bool.self, forKey: .enableHLSAdClean) ?? true
+        autoSkipIntroSeconds = max(0, try container.decodeIfPresent(Int.self, forKey: .autoSkipIntroSeconds) ?? 0)
+    }
 
     var badgeText: String {
         if !remarks.isEmpty { return remarks }
@@ -248,6 +334,7 @@ struct PlaybackRequest: Identifiable, Hashable {
     let initialEpisodeIndex: Int
     let headers: [String: String]
     let enableHLSAdClean: Bool
+    let autoSkipIntroSeconds: Int
     let liveChannel: LiveChannel?
     let vodItem: VodItem?
 
@@ -274,6 +361,7 @@ struct PlaybackRequest: Identifiable, Hashable {
             initialEpisodeIndex: 0,
             headers: channel.headers,
             enableHLSAdClean: channel.enableHLSAdClean,
+            autoSkipIntroSeconds: 0,
             liveChannel: channel,
             vodItem: nil
         )
@@ -294,6 +382,7 @@ struct PlaybackRequest: Identifiable, Hashable {
             initialEpisodeIndex: safeEpIdx,
             headers: item.headers,
             enableHLSAdClean: item.enableHLSAdClean,
+            autoSkipIntroSeconds: item.autoSkipIntroSeconds,
             liveChannel: nil,
             vodItem: item
         )

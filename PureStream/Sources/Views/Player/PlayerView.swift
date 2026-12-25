@@ -1,6 +1,7 @@
 import SwiftUI
 import AVKit
 import AVFoundation
+import CoreMedia
 import Combine
 
 // MARK: - 播放控制器
@@ -16,6 +17,8 @@ final class StreamPlayerController: ObservableObject {
     @Published var errorMessage: String?
     @Published var isUsingLocalProxy: Bool = false
     @Published var isDirectFallback: Bool = false
+    @Published private(set) var proxySessionId: String = UUID().uuidString
+    @Published private(set) var autoSkippedSeconds: Int = 0
 
     let request: PlaybackRequest
     let availableRates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
@@ -23,6 +26,7 @@ final class StreamPlayerController: ObservableObject {
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var failObserver: AnyCancellable?
+    private var didApplyAutoSkip: Bool = false
 
     init(request: PlaybackRequest) {
         self.request = request
@@ -77,11 +81,41 @@ final class StreamPlayerController: ObservableObject {
         loadCurrentEpisode(useLocalProxy: useLocalProxy)
     }
 
+    func skipForward(seconds: Double = 15) {
+        guard let item = player.currentItem else { return }
+        let current = player.currentTime().seconds
+        let baseSeconds = current.isFinite ? max(0, current) : 0
+        var target = baseSeconds + seconds
+        let duration = item.duration.seconds
+        if duration.isFinite && duration > 1 {
+            target = min(target, duration - 1)
+        }
+        let targetTime = CMTime(seconds: target, preferredTimescale: 600)
+        player.seek(to: targetTime, toleranceBefore: .zero, toleranceAfter: .zero)
+        HapticManager.shared.tap()
+    }
+
+    /// 获取点播片头自动跳过秒数（优先读取源的最新设置，兼容从收藏/历史进入的场景）
+    private var effectiveAutoSkipIntroSeconds: Int {
+        guard request.kind == .vod else { return 0 }
+        if let sourceId = request.vodItem?.sourceId,
+           let liveSource = SourceManager.shared.sources.first(where: { $0.id == sourceId }) {
+            return max(0, liveSource.autoSkipIntroSeconds)
+        }
+        return max(0, request.autoSkipIntroSeconds)
+    }
+
     func loadCurrentEpisode(useLocalProxy: Bool) {
         clearObservers()
         errorMessage = nil
         isLoading = true
         isDirectFallback = !useLocalProxy
+        didApplyAutoSkip = false
+        autoSkippedSeconds = 0
+
+        let newSessionId = UUID().uuidString
+        proxySessionId = newSessionId
+        LocalHLSProxy.shared.resetSessionStats(sessionId: newSessionId)
 
         guard let episode = currentEpisode,
               let rawURL = URL(string: episode.url.trimmingCharacters(in: .whitespacesAndNewlines)) else {
@@ -101,7 +135,8 @@ final class StreamPlayerController: ObservableObject {
             finalURL = LocalHLSProxy.shared.proxiedURL(
                 for: rawURL,
                 headers: request.headers,
-                cleanAds: request.enableHLSAdClean
+                cleanAds: request.enableHLSAdClean,
+                sessionId: newSessionId
             )
             isUsingLocalProxy = (finalURL != rawURL)
         } else {
@@ -151,6 +186,7 @@ final class StreamPlayerController: ObservableObject {
                     self.isLoading = false
                     self.errorMessage = nil
                     self.player.defaultRate = self.playbackRate
+                    self.applyAutoSkipIntroIfNeeded(for: observedItem)
                     if self.player.timeControlStatus == .playing {
                         self.player.rate = self.playbackRate
                     }
@@ -197,6 +233,24 @@ final class StreamPlayerController: ObservableObject {
             }
     }
 
+    private func applyAutoSkipIntroIfNeeded(for item: AVPlayerItem) {
+        guard !didApplyAutoSkip else { return }
+        let skipSeconds = effectiveAutoSkipIntroSeconds
+        guard skipSeconds > 0 else { return }
+
+        let duration = item.duration.seconds
+        // 仅当视频总时长未知或明显大于跳过秒数时才执行自动跳过，避免短视频误跳至结尾
+        if duration.isFinite && duration > 0 && duration <= Double(skipSeconds) + 5.0 {
+            didApplyAutoSkip = true
+            return
+        }
+
+        didApplyAutoSkip = true
+        autoSkippedSeconds = skipSeconds
+        let target = CMTime(seconds: Double(skipSeconds), preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
     private func clearObservers() {
         statusObservation?.invalidate()
         statusObservation = nil
@@ -237,6 +291,7 @@ private struct NativeAVPlayerRepresentable: UIViewControllerRepresentable {
 struct PlayerView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var libraryManager: LibraryManager
+    @EnvironmentObject private var hlsProxy: LocalHLSProxy
     @StateObject private var controller: StreamPlayerController
 
     @State private var isLandscape: Bool = false
@@ -248,6 +303,25 @@ struct PlayerView: View {
 
     private var isFavorite: Bool {
         libraryManager.isFavorite(id: controller.request.favoriteId)
+    }
+
+    private var proxyStatusText: String {
+        let stats = hlsProxy.stats(for: controller.proxySessionId)
+        var base: String
+        if stats.cleanedSeconds >= 0.5 {
+            let seconds = Int(stats.cleanedSeconds.rounded())
+            base = "本地代理 · 已过滤 \(seconds) 秒"
+        } else if stats.cleanedSegments > 0 {
+            base = "本地代理 · 已过滤 \(stats.cleanedSegments) 分片"
+        } else if controller.request.enableHLSAdClean {
+            base = "本地代理 · 切片清洗"
+        } else {
+            base = "本地代理"
+        }
+        if controller.autoSkippedSeconds > 0 {
+            base += " · 已跳片头 \(controller.autoSkippedSeconds)s"
+        }
+        return base
     }
 
     var body: some View {
@@ -320,6 +394,17 @@ struct PlayerView: View {
 
                 rateMenu(compact: true)
 
+                Button {
+                    controller.skipForward(seconds: 15)
+                } label: {
+                    Text("+15s")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .frame(height: 32)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+
                 if hasMultipleChoices {
                     Button {
                         showEpisodeSheetInLandscape = true
@@ -371,16 +456,16 @@ struct PlayerView: View {
                         .lineLimit(1)
                     HStack(spacing: 6) {
                         if controller.isUsingLocalProxy {
-                            Label(
-                                controller.request.enableHLSAdClean ? "本地代理 · 切片清洗" : "本地代理",
-                                systemImage: "shield.lefthalf.filled"
-                            )
-                            .font(.caption2)
-                            .foregroundStyle(PureTheme.liveDot)
+                            Label(proxyStatusText, systemImage: "shield.lefthalf.filled")
+                                .font(.caption2)
+                                .foregroundStyle(PureTheme.liveDot)
+                                .lineLimit(1)
                         } else {
-                            Text(controller.isDirectFallback ? "直连模式" : "原生硬件解码")
+                            let suffix = controller.autoSkippedSeconds > 0 ? " · 已跳片头 \(controller.autoSkippedSeconds)s" : ""
+                            Text((controller.isDirectFallback ? "直连模式" : "原生硬件解码") + suffix)
                                 .font(.caption2)
                                 .foregroundStyle(.white.opacity(0.6))
+                                .lineLimit(1)
                         }
                     }
                 }
@@ -406,36 +491,47 @@ struct PlayerView: View {
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .background(Color.black)
 
-            // 快捷控制条（倍速、横屏、直连/代理切换）
-            HStack(spacing: 10) {
-                rateMenu(compact: false)
+            // 快捷控制条（倍速、+15s、横屏、直连/代理切换）
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    rateMenu(compact: false)
 
-                Button {
-                    toggleOrientation()
-                } label: {
-                    Label("横屏", systemImage: "rotate.right")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .frame(height: 32)
-                        .background(Color.white.opacity(0.1), in: Capsule())
+                    Button {
+                        controller.skipForward(seconds: 15)
+                    } label: {
+                        Label("+15s", systemImage: "goforward.15")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(Color.white.opacity(0.12), in: Capsule())
+                    }
+
+                    Button {
+                        toggleOrientation()
+                    } label: {
+                        Label("横屏", systemImage: "rotate.right")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(Color.white.opacity(0.1), in: Capsule())
+                    }
+
+                    Button {
+                        controller.retry(useLocalProxy: !controller.isUsingLocalProxy)
+                    } label: {
+                        Label(controller.isUsingLocalProxy ? "切直连" : "切代理", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(Color.white.opacity(0.1), in: Capsule())
+                    }
                 }
-
-                Button {
-                    controller.retry(useLocalProxy: !controller.isUsingLocalProxy)
-                } label: {
-                    Label(controller.isUsingLocalProxy ? "切直连" : "切代理", systemImage: "arrow.triangle.2.circlepath")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .padding(.horizontal, 12)
-                        .frame(height: 32)
-                        .background(Color.white.opacity(0.1), in: Capsule())
-                }
-
-                Spacer()
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
 
             Divider().overlay(Color.white.opacity(0.1))
 

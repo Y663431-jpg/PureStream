@@ -372,7 +372,8 @@ final class SourceManager: ObservableObject {
                 summary: cleanedSummary,
                 playSources: parsedSources,
                 headers: source.customHeaders,
-                enableHLSAdClean: source.enableHLSAdClean
+                enableHLSAdClean: source.enableHLSAdClean,
+                autoSkipIntroSeconds: source.autoSkipIntroSeconds
             )
         }
 

@@ -116,6 +116,11 @@ struct SourceManagementView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                if source.type == .cms && source.autoSkipIntroSeconds > 0 {
+                    Label("跳片头 \(source.autoSkipIntroSeconds)s", systemImage: "goforward")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 if !source.customHeaders.isEmpty {
                     Label("自定义 Header", systemImage: "slider.horizontal.3")
                         .font(.caption2)
@@ -196,9 +201,12 @@ struct SourceEditorSheet: View {
     @State private var userAgent: String
     @State private var referer: String
     @State private var enableHLSAdClean: Bool
+    @State private var autoSkipIntroSeconds: Int
 
     @State private var isTesting: Bool = false
     @State private var testResult: SourceTestResult?
+
+    private let skipIntroOptions: [Int] = [0, 10, 15, 20]
 
     init(existing: MediaSource?, onSave: @escaping (MediaSource) -> Void) {
         self.existing = existing
@@ -210,6 +218,7 @@ struct SourceEditorSheet: View {
         _userAgent = State(initialValue: existing?.userAgent ?? "")
         _referer = State(initialValue: existing?.referer ?? "")
         _enableHLSAdClean = State(initialValue: existing?.enableHLSAdClean ?? true)
+        _autoSkipIntroSeconds = State(initialValue: existing?.autoSkipIntroSeconds ?? 0)
     }
 
     private var canSave: Bool {
@@ -248,10 +257,27 @@ struct SourceEditorSheet: View {
 
                 Section {
                     Toggle("开启 HLS 切片清洗", isOn: $enableHLSAdClean)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("自动跳过片头（秒）")
+                            Spacer()
+                            Text(autoSkipIntroSeconds == 0 ? "关闭" : "\(autoSkipIntroSeconds) 秒")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Picker("自动跳过片头（秒）", selection: $autoSkipIntroSeconds) {
+                            ForEach(skipIntroOptions, id: \.self) { seconds in
+                                Text(seconds == 0 ? "0s" : "\(seconds)s").tag(seconds)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    .padding(.vertical, 4)
                 } header: {
-                    Text("本地代理与清洗")
+                    Text("本地代理与去广告")
                 } footer: {
-                    Text("自动剔除被 #EXT-X-DISCONTINUITY 夹在中间、总时长 3~25 秒的异常插播短分段。")
+                    Text("切片清洗会递归代理嵌套 m3u8 并自动剔除片头/片中/片尾异常插播段；自动跳过片头仅对点播影片生效，起播就绪后自动跳转。")
                 }
 
                 Section {
@@ -328,6 +354,7 @@ struct SourceEditorSheet: View {
             userAgent: userAgent.trimmingCharacters(in: .whitespacesAndNewlines),
             referer: referer.trimmingCharacters(in: .whitespacesAndNewlines),
             enableHLSAdClean: enableHLSAdClean,
+            autoSkipIntroSeconds: autoSkipIntroSeconds,
             isBuiltIn: existing?.isBuiltIn ?? false,
             createdAt: existing?.createdAt ?? Date()
         )
