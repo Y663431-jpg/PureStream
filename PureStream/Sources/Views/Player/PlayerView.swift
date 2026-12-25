@@ -394,15 +394,19 @@ struct PlayerView: View {
 
                 rateMenu(compact: true)
 
-                Button {
-                    controller.skipForward(seconds: 15)
-                } label: {
-                    Text("+15s")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 11)
-                        .frame(height: 32)
-                        .background(.ultraThinMaterial, in: Capsule())
+                if controller.request.kind == .vod {
+                    Button {
+                        controller.skipForward(seconds: 15)
+                    } label: {
+                        Text("+15s")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .padding(.horizontal, 11)
+                            .frame(height: 32)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
                 }
 
                 if hasMultipleChoices {
@@ -491,47 +495,68 @@ struct PlayerView: View {
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .background(Color.black)
 
-            // 快捷控制条（倍速、+15s、横屏、直连/代理切换）
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    rateMenu(compact: false)
+            // 快捷控制条（均分自适应屏幕宽度，点播显示 4 按钮，直播自动隐藏 +15s 显示 3 按钮）
+            HStack(spacing: 8) {
+                rateMenu(compact: false)
 
+                if controller.request.kind == .vod {
                     Button {
                         controller.skipForward(seconds: 15)
                     } label: {
-                        Label("+15s", systemImage: "goforward.15")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .frame(height: 32)
-                            .background(Color.white.opacity(0.12), in: Capsule())
-                    }
-
-                    Button {
-                        toggleOrientation()
-                    } label: {
-                        Label("横屏", systemImage: "rotate.right")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .frame(height: 32)
-                            .background(Color.white.opacity(0.1), in: Capsule())
-                    }
-
-                    Button {
-                        controller.retry(useLocalProxy: !controller.isUsingLocalProxy)
-                    } label: {
-                        Label(controller.isUsingLocalProxy ? "切直连" : "切代理", systemImage: "arrow.triangle.2.circlepath")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .padding(.horizontal, 12)
-                            .frame(height: 32)
-                            .background(Color.white.opacity(0.1), in: Capsule())
+                        HStack(spacing: 4) {
+                            Image(systemName: "goforward.15")
+                                .font(.caption2.weight(.semibold))
+                            Text("+15s")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(Color.white.opacity(0.12), in: Capsule())
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+
+                Button {
+                    toggleOrientation()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "rotate.right")
+                            .font(.caption2.weight(.medium))
+                        Text("横屏")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 34)
+                    .background(Color.white.opacity(0.1), in: Capsule())
+                }
+
+                Button {
+                    controller.retry(useLocalProxy: !controller.isUsingLocalProxy)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.caption2.weight(.medium))
+                        Text(controller.isUsingLocalProxy ? "切直连" : "切代理")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 6)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 34)
+                    .background(Color.white.opacity(0.1), in: Capsule())
+                }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
 
             Divider().overlay(Color.white.opacity(0.1))
 
@@ -654,8 +679,11 @@ struct PlayerView: View {
             Text(formatRate(controller.playbackRate))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .frame(height: 32)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, compact ? 12 : 6)
+                .frame(maxWidth: compact ? nil : CGFloat.infinity)
+                .frame(height: compact ? 32 : 34)
                 .background(
                     compact ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.white.opacity(0.1)),
                     in: Capsule()
