@@ -133,7 +133,7 @@ final class ImageCacheManager {
     }
 }
 
-/// 带本地缓存与极简占位图的远程图片组件
+/// 带本地缓存与极简占位图的远程图片组件（建议放在固定比例占位容器的 overlay 中配合 .clipped() 使用）
 struct CachedAsyncImage: View {
     let urlString: String?
     var headers: [String: String] = [:]
@@ -144,20 +144,24 @@ struct CachedAsyncImage: View {
     @State private var currentURL: String?
 
     var body: some View {
-        ZStack {
+        Group {
             if let loadedImage {
-                Image(uiImage: loadedImage)
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
-            } else {
-                ZStack {
-                    Color.primary.opacity(0.06)
-                    Image(systemName: placeholderIcon)
-                        .font(.system(size: 24, weight: .light))
-                        .foregroundStyle(.secondary.opacity(0.6))
+                if contentMode == .fill {
+                    Image(uiImage: loadedImage)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(uiImage: loadedImage)
+                        .resizable()
+                        .scaledToFit()
                 }
+            } else {
+                Image(systemName: placeholderIcon)
+                    .font(.system(size: 24, weight: .light))
+                    .foregroundStyle(.secondary.opacity(0.6))
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: urlString) {
             guard let urlString, !urlString.isEmpty else {
                 loadedImage = nil

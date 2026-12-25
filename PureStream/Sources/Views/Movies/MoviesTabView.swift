@@ -232,7 +232,7 @@ struct MoviesTabView: View {
             }
         } else {
             ScrollView {
-                LazyVGrid(columns: columns, spacing: 14) {
+                LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(items) { vod in
                         VodPosterCard(
                             vod: vod,
@@ -256,8 +256,8 @@ struct MoviesTabView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 6)
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
 
                 // 触底分页状态指示
                 Group {
@@ -357,7 +357,7 @@ struct MoviesTabView: View {
     }
 }
 
-// MARK: - 影片海报卡片
+// MARK: - 影片卡片（16:10 占位裁切 + 图文上下分离，彻底防止宽图撑爆网格）
 
 private struct VodPosterCard: View {
     let vod: VodItem
@@ -366,37 +366,41 @@ private struct VodPosterCard: View {
     let onQuickPlay: () -> Void
     let onToggleFavorite: () -> Void
 
+    private var subtitleText: String {
+        let parts = [vod.typeName, vod.remarks].filter { !$0.isEmpty }
+        if !parts.isEmpty {
+            return parts.joined(separator: " · ")
+        }
+        return vod.updateTime.isEmpty ? vod.sourceName : vod.updateTime
+    }
+
     var body: some View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 0) {
-                ZStack(alignment: .topTrailing) {
-                    CachedAsyncImage(
-                        urlString: vod.coverURL,
-                        headers: vod.headers,
-                        contentMode: .fill,
-                        placeholderIcon: "film"
-                    )
-                    .frame(maxWidth: .infinity)
-                    .aspectRatio(2.0 / 3.0, contentMode: .fill)
+                PureTheme.elevatedSurface
+                    .aspectRatio(16.0 / 10.0, contentMode: .fit)
+                    .overlay {
+                        CachedAsyncImage(
+                            urlString: vod.coverURL,
+                            headers: vod.headers,
+                            contentMode: .fill,
+                            placeholderIcon: "film"
+                        )
+                    }
                     .clipped()
 
-                    if !vod.badgeText.isEmpty {
-                        Text(vod.badgeText)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.68), in: Capsule())
-                            .padding(8)
-                    }
-                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(vod.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2, reservesSpace: true)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 4) {
-                        Text(vod.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
+                        Text(subtitleText)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 2)
                         if isFavorite {
@@ -405,21 +409,21 @@ private struct VodPosterCard: View {
                                 .foregroundStyle(.yellow)
                         }
                     }
-
-                    Text(vod.typeName.isEmpty ? vod.updateTime : vod.typeName)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(PureTheme.cardBackground)
             }
-            .background(PureTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .frame(maxWidth: .infinity)
+            .background(PureTheme.cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(PureTheme.hairlineBorder, lineWidth: 0.7)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipped()
         }
         .buttonStyle(.plain)
         .contextMenu {

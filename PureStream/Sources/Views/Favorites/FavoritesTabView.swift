@@ -15,20 +15,24 @@ struct FavoritesTabView: View {
     @State private var segment: LibrarySegment = .favorites
     @State private var showClearHistoryConfirm: Bool = false
 
+    private let columns = [
+        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12)
+    ]
+
     var body: some View {
         NavigationStack {
             ZStack {
                 PureTheme.background.ignoresSafeArea()
 
                 VStack(spacing: 0) {
-                    // 原生分段控件，保留系统默认材质与水滴滑动手感
                     Picker("列表切换", selection: $segment) {
                         ForEach(LibrarySegment.allCases) { item in
                             Text(item.rawValue).tag(item)
                         }
                     }
                     .pickerStyle(.segmented)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                     .onChange(of: segment) { _ in
                         HapticManager.shared.selection()
@@ -71,65 +75,25 @@ struct FavoritesTabView: View {
                 subtitle: "在直播频道、影片卡片长按或播放页点击星标即可加入收藏夹。"
             )
         } else {
-            List {
-                ForEach(libraryManager.favorites) { item in
-                    Button {
-                        playFavorite(item)
-                    } label: {
-                        HStack(spacing: 12) {
-                            CachedAsyncImage(
-                                urlString: item.coverURL,
-                                headers: item.liveChannel?.headers ?? item.vodItem?.headers ?? [:],
-                                contentMode: item.kind == .live ? .fit : .fill,
-                                placeholderIcon: item.kind == .live ? "play.tv" : "film"
-                            )
-                            .frame(width: 60, height: 60)
-                            .background(Color.primary.opacity(0.05))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text(item.kind == .live ? "直播" : "影片")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(item.kind == .live ? PureTheme.liveDot : PureTheme.accent)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(
-                                            (item.kind == .live ? PureTheme.liveDot : PureTheme.accent).opacity(0.15),
-                                            in: Capsule()
-                                        )
-                                    Text(item.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                }
-
-                                Text(item.subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 12) {
+                    ForEach(libraryManager.favorites) { item in
+                        FavoriteGridCard(
+                            item: item,
+                            onTap: {
+                                playFavorite(item)
+                            },
+                            onRemove: {
+                                libraryManager.removeFavorite(id: item.id)
+                                HapticManager.shared.impact()
                             }
-
-                            Spacer()
-
-                            Image(systemName: "play.circle.fill")
-                                .font(.system(size: 22))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 4)
+                        )
                     }
-                    .listRowBackground(PureTheme.cardBackground)
                 }
-                .onDelete { offsets in
-                    for index in offsets {
-                        let item = libraryManager.favorites[index]
-                        libraryManager.removeFavorite(id: item.id)
-                    }
-                    HapticManager.shared.impact()
-                }
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+                .padding(.bottom, 24)
             }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
         }
     }
 
@@ -148,15 +112,18 @@ struct FavoritesTabView: View {
                         playHistory(record)
                     } label: {
                         HStack(spacing: 12) {
-                            CachedAsyncImage(
-                                urlString: record.coverURL,
-                                headers: record.liveChannel?.headers ?? record.vodItem?.headers ?? [:],
-                                contentMode: record.kind == .live ? .fit : .fill,
-                                placeholderIcon: record.kind == .live ? "play.tv" : "film"
-                            )
-                            .frame(width: 60, height: 60)
-                            .background(Color.primary.opacity(0.05))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            PureTheme.elevatedSurface
+                                .frame(width: 88, height: 55)
+                                .overlay {
+                                    CachedAsyncImage(
+                                        urlString: record.coverURL,
+                                        headers: record.liveChannel?.headers ?? record.vodItem?.headers ?? [:],
+                                        contentMode: .fill,
+                                        placeholderIcon: record.kind == .live ? "play.tv" : "film"
+                                    )
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .clipped()
 
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(record.title)
@@ -177,7 +144,7 @@ struct FavoritesTabView: View {
                                 }
                             }
 
-                            Spacer()
+                            Spacer(minLength: 4)
 
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
@@ -238,5 +205,79 @@ struct FavoritesTabView: View {
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.unitsStyle = .short
         return formatter.localizedString(for: date, relativeTo: Date())
+    }
+}
+
+// MARK: - 收藏双列卡片（与直播/影片保持一致的 16:10 占位裁切 + 图文上下分离）
+
+private struct FavoriteGridCard: View {
+    let item: FavoriteItem
+    let onTap: () -> Void
+    let onRemove: () -> Void
+
+    private var subtitleText: String {
+        let tag = item.kind == .live ? "直播" : "影片"
+        if item.subtitle.isEmpty {
+            return tag
+        }
+        return "\(tag) · \(item.subtitle)"
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 0) {
+                PureTheme.elevatedSurface
+                    .aspectRatio(16.0 / 10.0, contentMode: .fit)
+                    .overlay {
+                        CachedAsyncImage(
+                            urlString: item.coverURL,
+                            headers: item.liveChannel?.headers ?? item.vodItem?.headers ?? [:],
+                            contentMode: .fill,
+                            placeholderIcon: item.kind == .live ? "play.tv" : "film"
+                        )
+                    }
+                    .clipped()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(item.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2, reservesSpace: true)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text(subtitleText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(PureTheme.cardBackground)
+            }
+            .frame(maxWidth: .infinity)
+            .background(PureTheme.cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(PureTheme.hairlineBorder, lineWidth: 0.7)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipped()
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                onTap()
+            } label: {
+                Label("立即播放", systemImage: "play.fill")
+            }
+            Button(role: .destructive) {
+                onRemove()
+            } label: {
+                Label("移出收藏", systemImage: "star.slash")
+            }
+        }
     }
 }

@@ -17,31 +17,35 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            // 原生 SwiftUI TabView，不覆盖 UITabBar.appearance()，完整保留系统原生材质与动效
+            // 原生 SwiftUI TabView，底部 TabBar 采用纯黑不透明背景防止浅色封面透出
             TabView(selection: $selectedTab) {
-                LiveTabView(onPlay: startPlayback)
-                    .tabItem {
-                        Label("直播", systemImage: "dot.radiowaves.left.and.right")
-                    }
-                    .tag(MainTab.live)
+                Group {
+                    LiveTabView(onPlay: startPlayback)
+                        .tabItem {
+                            Label("直播", systemImage: "dot.radiowaves.left.and.right")
+                        }
+                        .tag(MainTab.live)
 
-                MoviesTabView(onPlay: startPlayback)
-                    .tabItem {
-                        Label("影片", systemImage: "film.stack")
-                    }
-                    .tag(MainTab.movies)
+                    MoviesTabView(onPlay: startPlayback)
+                        .tabItem {
+                            Label("影片", systemImage: "film.stack")
+                        }
+                        .tag(MainTab.movies)
 
-                FavoritesTabView(onPlay: startPlayback)
-                    .tabItem {
-                        Label("收藏", systemImage: "star")
-                    }
-                    .tag(MainTab.favorites)
+                    FavoritesTabView(onPlay: startPlayback)
+                        .tabItem {
+                            Label("收藏", systemImage: "star")
+                        }
+                        .tag(MainTab.favorites)
 
-                SettingsTabView()
-                    .tabItem {
-                        Label("设置", systemImage: "gearshape")
-                    }
-                    .tag(MainTab.settings)
+                    SettingsTabView()
+                        .tabItem {
+                            Label("设置", systemImage: "gearshape")
+                        }
+                        .tag(MainTab.settings)
+                }
+                .toolbarBackground(.visible, for: .tabBar)
+                .toolbarBackground(PureTheme.tabBarBackground, for: .tabBar)
             }
             .blur(radius: lockManager.isPrivacyShieldActive ? 22 : 0)
             .allowsHitTesting(!lockManager.isPrivacyShieldActive)

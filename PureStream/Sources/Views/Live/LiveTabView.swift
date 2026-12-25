@@ -171,8 +171,8 @@ struct LiveTabView: View {
                         )
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 6)
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
                 .padding(.bottom, 24)
             }
             .refreshable {
@@ -182,7 +182,7 @@ struct LiveTabView: View {
     }
 }
 
-// MARK: - 直播频道极简卡片
+// MARK: - 直播频道极简卡片（16:10 占位裁切 + 图文上下分离）
 
 private struct LiveChannelCard: View {
     let channel: LiveChannel
@@ -193,38 +193,33 @@ private struct LiveChannelCard: View {
     var body: some View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 0) {
-                ZStack(alignment: .topLeading) {
-                    CachedAsyncImage(
-                        urlString: channel.logoURL,
-                        headers: channel.headers,
-                        contentMode: .fit,
-                        placeholderIcon: "play.tv"
-                    )
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 98)
-                    .background(Color.primary.opacity(0.04))
+                PureTheme.elevatedSurface
+                    .aspectRatio(16.0 / 10.0, contentMode: .fit)
+                    .overlay {
+                        CachedAsyncImage(
+                            urlString: channel.logoURL,
+                            headers: channel.headers,
+                            contentMode: .fill,
+                            placeholderIcon: "play.tv"
+                        )
+                    }
                     .clipped()
 
-                    // 左上角「在线」状态标识
-                    HStack(spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(channel.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2, reservesSpace: true)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 5) {
                         Circle()
                             .fill(PureTheme.liveDot)
                             .frame(width: 6, height: 6)
-                        Text("在线")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color.black.opacity(0.62), in: Capsule())
-                    .padding(8)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 4) {
-                        Text(channel.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
+                        Text("在线 · \(channel.group)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer(minLength: 2)
                         if isFavorite {
@@ -233,21 +228,21 @@ private struct LiveChannelCard: View {
                                 .foregroundStyle(.yellow)
                         }
                     }
-
-                    Text(channel.group)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(PureTheme.cardBackground)
             }
-            .background(PureTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .frame(maxWidth: .infinity)
+            .background(PureTheme.cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(PureTheme.hairlineBorder, lineWidth: 0.7)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipped()
         }
         .buttonStyle(.plain)
         .contextMenu {

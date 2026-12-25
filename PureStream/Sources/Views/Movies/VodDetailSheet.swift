@@ -73,18 +73,22 @@ struct VodDetailSheet: View {
 
     private var headerSection: some View {
         HStack(alignment: .top, spacing: 14) {
-            CachedAsyncImage(
-                urlString: vod.coverURL,
-                headers: vod.headers,
-                contentMode: .fill,
-                placeholderIcon: "film"
-            )
-            .frame(width: 96, height: 140)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(PureTheme.hairlineBorder, lineWidth: 0.7)
-            }
+            PureTheme.elevatedSurface
+                .frame(width: 96, height: 140)
+                .overlay {
+                    CachedAsyncImage(
+                        urlString: vod.coverURL,
+                        headers: vod.headers,
+                        contentMode: .fill,
+                        placeholderIcon: "film"
+                    )
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(PureTheme.hairlineBorder, lineWidth: 0.7)
+                }
+                .clipped()
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(vod.title)

@@ -42,8 +42,14 @@ enum PureTheme {
 
     static let elevatedSurface = Color(UIColor { trait in
         trait.userInterfaceStyle == .dark
-            ? UIColor(red: 30.0 / 255.0, green: 30.0 / 255.0, blue: 34.0 / 255.0, alpha: 1)
+            ? UIColor(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0, alpha: 1) // #1C1C1E
             : UIColor.tertiarySystemGroupedBackground
+    })
+
+    static let tabBarBackground = Color(UIColor { trait in
+        trait.userInterfaceStyle == .dark
+            ? UIColor(red: 0, green: 0, blue: 0, alpha: 1) // #000000 纯黑不透明
+            : UIColor.systemBackground
     })
 
     static let hairlineBorder = Color(UIColor { trait in
