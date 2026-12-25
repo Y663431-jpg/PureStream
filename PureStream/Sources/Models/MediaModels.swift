@@ -1,0 +1,310 @@
+import Foundation
+
+// MARK: - 源类型
+
+enum SourceType: String, Codable, CaseIterable, Identifiable, Hashable {
+    case m3u = "m3u"
+    case cms = "cms"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .m3u: return "M3U 直播源"
+        case .cms: return "标准 CMS 源"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .m3u: return "M3U"
+        case .cms: return "CMS"
+        }
+    }
+}
+
+// MARK: - 源配置
+
+struct MediaSource: Identifiable, Codable, Hashable {
+    var id: UUID
+    var name: String
+    var type: SourceType
+    var url: String
+    var isEnabled: Bool
+    var userAgent: String
+    var referer: String
+    var enableHLSAdClean: Bool
+    var isBuiltIn: Bool
+    var createdAt: Date
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        type: SourceType,
+        url: String,
+        isEnabled: Bool = true,
+        userAgent: String = "",
+        referer: String = "",
+        enableHLSAdClean: Bool = true,
+        isBuiltIn: Bool = false,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.type = type
+        self.url = url
+        self.isEnabled = isEnabled
+        self.userAgent = userAgent
+        self.referer = referer
+        self.enableHLSAdClean = enableHLSAdClean
+        self.isBuiltIn = isBuiltIn
+        self.createdAt = createdAt
+    }
+
+    var customHeaders: [String: String] {
+        var result: [String: String] = [:]
+        let trimmedUA = userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedUA.isEmpty {
+            result["User-Agent"] = trimmedUA
+        }
+        let trimmedReferer = referer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedReferer.isEmpty {
+            result["Referer"] = trimmedReferer
+        }
+        return result
+    }
+}
+
+// MARK: - 直播频道模型
+
+struct LiveChannel: Identifiable, Codable, Hashable {
+    var id: String
+    var sourceId: UUID
+    var sourceName: String
+    var name: String
+    var group: String
+    var logoURL: String?
+    var streamURL: String
+    var headers: [String: String]
+    var enableHLSAdClean: Bool
+
+    init(
+        sourceId: UUID,
+        sourceName: String,
+        name: String,
+        group: String,
+        logoURL: String?,
+        streamURL: String,
+        headers: [String: String],
+        enableHLSAdClean: Bool
+    ) {
+        self.id = "\(sourceId.uuidString)_\(name)_\(streamURL)"
+        self.sourceId = sourceId
+        self.sourceName = sourceName
+        self.name = name
+        self.group = group.isEmpty ? "默认分组" : group
+        self.logoURL = logoURL?.isEmpty == true ? nil : logoURL
+        self.streamURL = streamURL
+        self.headers = headers
+        self.enableHLSAdClean = enableHLSAdClean
+    }
+}
+
+// MARK: - CMS 影片模型
+
+struct VodCategory: Identifiable, Codable, Hashable {
+    var id: String
+    var name: String
+}
+
+struct VodEpisode: Identifiable, Codable, Hashable {
+    var id: String
+    var title: String
+    var url: String
+
+    init(id: String = UUID().uuidString, title: String, url: String) {
+        self.id = id
+        self.title = title
+        self.url = url
+    }
+}
+
+struct VodPlaySource: Identifiable, Codable, Hashable {
+    var id: String
+    var name: String
+    var episodes: [VodEpisode]
+
+    init(id: String = UUID().uuidString, name: String, episodes: [VodEpisode]) {
+        self.id = id
+        self.name = name
+        self.episodes = episodes
+    }
+
+    var containsHLS: Bool {
+        episodes.contains { $0.url.lowercased().contains(".m3u8") }
+    }
+}
+
+struct VodItem: Identifiable, Codable, Hashable {
+    var id: String
+    var vodId: String
+    var sourceId: UUID
+    var sourceName: String
+    var title: String
+    var coverURL: String?
+    var typeName: String
+    var remarks: String
+    var updateTime: String
+    var year: String
+    var area: String
+    var summary: String
+    var playSources: [VodPlaySource]
+    var headers: [String: String]
+    var enableHLSAdClean: Bool
+
+    var badgeText: String {
+        if !remarks.isEmpty { return remarks }
+        if !typeName.isEmpty { return typeName }
+        return updateTime
+    }
+}
+
+struct VodPageResult {
+    let items: [VodItem]
+    let page: Int
+    let pageCount: Int
+    let total: Int
+    let categories: [VodCategory]
+}
+
+// MARK: - 收藏与历史记录
+
+enum MediaKind: String, Codable, Hashable {
+    case live
+    case vod
+}
+
+struct FavoriteItem: Identifiable, Codable, Hashable {
+    var id: String
+    var kind: MediaKind
+    var title: String
+    var subtitle: String
+    var coverURL: String?
+    var savedAt: Date
+    var liveChannel: LiveChannel?
+    var vodItem: VodItem?
+
+    static func from(channel: LiveChannel) -> FavoriteItem {
+        FavoriteItem(
+            id: "live_\(channel.id)",
+            kind: .live,
+            title: channel.name,
+            subtitle: channel.group,
+            coverURL: channel.logoURL,
+            savedAt: Date(),
+            liveChannel: channel,
+            vodItem: nil
+        )
+    }
+
+    static func from(vod: VodItem) -> FavoriteItem {
+        FavoriteItem(
+            id: "vod_\(vod.id)",
+            kind: .vod,
+            title: vod.title,
+            subtitle: vod.badgeText.isEmpty ? vod.sourceName : vod.badgeText,
+            coverURL: vod.coverURL,
+            savedAt: Date(),
+            liveChannel: nil,
+            vodItem: vod
+        )
+    }
+}
+
+struct HistoryRecord: Identifiable, Codable, Hashable {
+    var id: String
+    var kind: MediaKind
+    var title: String
+    var subtitle: String
+    var coverURL: String?
+    var sourceIndex: Int
+    var episodeIndex: Int
+    var episodeTitle: String
+    var watchedAt: Date
+    var liveChannel: LiveChannel?
+    var vodItem: VodItem?
+}
+
+// MARK: - 播放请求上下文
+
+struct PlaybackRequest: Identifiable, Hashable {
+    let id: String
+    let kind: MediaKind
+    let title: String
+    let subtitle: String
+    let coverURL: String?
+    let playSources: [VodPlaySource]
+    let initialSourceIndex: Int
+    let initialEpisodeIndex: Int
+    let headers: [String: String]
+    let enableHLSAdClean: Bool
+    let liveChannel: LiveChannel?
+    let vodItem: VodItem?
+
+    var favoriteId: String {
+        switch kind {
+        case .live:
+            return "live_\(liveChannel?.id ?? id)"
+        case .vod:
+            return "vod_\(vodItem?.id ?? id)"
+        }
+    }
+
+    static func live(_ channel: LiveChannel) -> PlaybackRequest {
+        let ep = VodEpisode(id: channel.id, title: "直播流", url: channel.streamURL)
+        let source = VodPlaySource(id: channel.sourceId.uuidString, name: channel.sourceName, episodes: [ep])
+        return PlaybackRequest(
+            id: "play_live_\(channel.id)",
+            kind: .live,
+            title: channel.name,
+            subtitle: channel.group,
+            coverURL: channel.logoURL,
+            playSources: [source],
+            initialSourceIndex: 0,
+            initialEpisodeIndex: 0,
+            headers: channel.headers,
+            enableHLSAdClean: channel.enableHLSAdClean,
+            liveChannel: channel,
+            vodItem: nil
+        )
+    }
+
+    static func vod(_ item: VodItem, sourceIndex: Int = 0, episodeIndex: Int = 0) -> PlaybackRequest {
+        let safeSourceIdx = max(0, min(sourceIndex, max(0, item.playSources.count - 1)))
+        let episodeCount = item.playSources.indices.contains(safeSourceIdx) ? item.playSources[safeSourceIdx].episodes.count : 0
+        let safeEpIdx = max(0, min(episodeIndex, max(0, episodeCount - 1)))
+        return PlaybackRequest(
+            id: "play_vod_\(item.id)_\(safeSourceIdx)_\(safeEpIdx)",
+            kind: .vod,
+            title: item.title,
+            subtitle: item.badgeText,
+            coverURL: item.coverURL,
+            playSources: item.playSources,
+            initialSourceIndex: safeSourceIdx,
+            initialEpisodeIndex: safeEpIdx,
+            headers: item.headers,
+            enableHLSAdClean: item.enableHLSAdClean,
+            liveChannel: nil,
+            vodItem: item
+        )
+    }
+}
+
+// MARK: - 源测试结果
+
+struct SourceTestResult {
+    let success: Bool
+    let statusCode: Int?
+    let latencyMs: Int
+    let message: String
+}

@@ -1,0 +1,21 @@
+# Xcode & Build
+*.xcodeproj/
+*.xcworkspace/
+build/
+DerivedData/
+Payload/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# macOS & Windows
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# User state
+xcuserdata/
+*.xccheckout
+*.moved-aside
+*.hmap
+*.xcuserstate
