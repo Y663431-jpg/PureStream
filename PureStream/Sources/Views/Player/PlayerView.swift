@@ -588,14 +588,74 @@ final class StreamPlayerController: ObservableObject {
     }
 }
 
-// MARK: - AVPlayerViewController 封装（硬件解码 + 系统 PiP 画中画 + 动态 videoGravity）
+// MARK: - AVPlayerViewController 封装（硬件解码 + 系统 PiP + 全屏隐藏状态栏/Home 条 + 画面轻点回调）
+
+private final class ImmersiveAVPlayerViewController: AVPlayerViewController, UIGestureRecognizerDelegate {
+    var hideSystemChrome: Bool = false {
+        didSet {
+            guard oldValue != hideSystemChrome else { return }
+            setNeedsStatusBarAppearanceUpdate()
+            setNeedsUpdateOfHomeIndicatorAutoHidden()
+        }
+    }
+
+    var onCanvasTap: (() -> Void)?
+    private var tapRecognizer: UITapGestureRecognizer?
+
+    override var prefersStatusBarHidden: Bool {
+        hideSystemChrome
+    }
+
+    override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
+        .fade
+    }
+
+    override var prefersHomeIndicatorAutoHidden: Bool {
+        hideSystemChrome
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleCanvasTap))
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        tap.delaysTouchesEnded = false
+        tap.delegate = self
+        view.addGestureRecognizer(tap)
+        tapRecognizer = tap
+    }
+
+    @objc private func handleCanvasTap() {
+        onCanvasTap?()
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        var cursor: UIView? = touch.view
+        while let current = cursor {
+            if current is UIControl {
+                return false
+            }
+            cursor = current.superview
+        }
+        return true
+    }
+}
 
 private struct NativeAVPlayerRepresentable: UIViewControllerRepresentable {
     let player: AVPlayer
     let videoGravity: AVLayerVideoGravity
+    let hideSystemChrome: Bool
+    let onCanvasTap: () -> Void
 
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
+    func makeUIViewController(context: Context) -> ImmersiveAVPlayerViewController {
+        let controller = ImmersiveAVPlayerViewController()
         controller.player = player
         controller.allowsPictureInPicturePlayback = true
         controller.canStartPictureInPictureAutomaticallyFromInline = true
@@ -603,17 +663,23 @@ private struct NativeAVPlayerRepresentable: UIViewControllerRepresentable {
         controller.entersFullScreenWhenPlaybackBegins = false
         controller.exitsFullScreenWhenPlaybackEnds = false
         controller.videoGravity = videoGravity
+        controller.hideSystemChrome = hideSystemChrome
+        controller.onCanvasTap = onCanvasTap
         controller.view.backgroundColor = .black
         return controller
     }
 
-    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+    func updateUIViewController(_ uiViewController: ImmersiveAVPlayerViewController, context: Context) {
         if uiViewController.player !== player {
             uiViewController.player = player
         }
         if uiViewController.videoGravity != videoGravity {
             uiViewController.videoGravity = videoGravity
         }
+        if uiViewController.hideSystemChrome != hideSystemChrome {
+            uiViewController.hideSystemChrome = hideSystemChrome
+        }
+        uiViewController.onCanvasTap = onCanvasTap
     }
 }
 
@@ -629,6 +695,12 @@ struct PlayerView: View {
     @State private var isLandscape: Bool = false
     @State private var showEpisodeSheet: Bool = false
     @State private var reverseEpisodeOrder: Bool = false
+    @State private var showImmersiveOverlay: Bool = true
+    @State private var overlayAutoHideTask: Task<Void, Never>?
+
+    private var isImmersiveFullScreen: Bool {
+        isLandscape || controller.isVerticalVideo
+    }
 
     init(request: PlaybackRequest) {
         _controller = StateObject(wrappedValue: StreamPlayerController(request: request))
@@ -686,17 +758,31 @@ struct PlayerView: View {
             }
             .onChange(of: landscape) { newValue in
                 isLandscape = newValue
+                if newValue {
+                    revealImmersiveOverlayAndScheduleHide()
+                }
+            }
+            .onChange(of: controller.isVerticalVideo) { isVertical in
+                if isVertical {
+                    revealImmersiveOverlayAndScheduleHide()
+                }
             }
             .onAppear {
                 isLandscape = landscape
+                if landscape || controller.isVerticalVideo {
+                    revealImmersiveOverlayAndScheduleHide()
+                }
             }
         }
-        .statusBarHidden(isLandscape)
+        .statusBarHidden(isImmersiveFullScreen)
+        .persistentSystemOverlays(isImmersiveFullScreen ? .hidden : .automatic)
         .onAppear {
             AppDelegate.updateOrientation(lock: .allButUpsideDown)
             controller.startInitialPlayback()
         }
         .onDisappear {
+            overlayAutoHideTask?.cancel()
+            overlayAutoHideTask = nil
             controller.cleanup()
             AppDelegate.updateOrientation(lock: .portrait, request: .portrait)
         }
@@ -708,6 +794,11 @@ struct PlayerView: View {
         .sheet(isPresented: $showEpisodeSheet) {
             episodePickerSheet
                 .presentationDetents([.medium, .large])
+        }
+        .onChange(of: showEpisodeSheet) { isPresented in
+            if !isPresented && isImmersiveFullScreen {
+                scheduleOverlayAutoHide()
+            }
         }
     }
 
@@ -743,6 +834,7 @@ struct PlayerView: View {
                     Button {
                         libraryManager.toggleFavorite(from: controller.request)
                         HapticManager.shared.impact()
+                        scheduleOverlayAutoHide()
                     } label: {
                         Image(systemName: isFavorite ? "star.fill" : "star")
                             .font(.system(size: 15, weight: .medium))
@@ -752,12 +844,13 @@ struct PlayerView: View {
                     }
                 }
 
-                // 顶部轻量悬浮快捷控制条（不遮挡底部原生播放控制栏）
+                // 顶部轻量悬浮快捷控制条（全屏 3.5 秒后自动隐身，轻点画面重新呼出）
                 HStack(spacing: 6) {
                     rateMenu(compact: false, translucent: true)
 
                     Button {
                         controller.toggleVideoGravity()
+                        scheduleOverlayAutoHide()
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: gravityButtonIcon)
@@ -777,6 +870,7 @@ struct PlayerView: View {
                     if controller.request.kind == .vod {
                         Button {
                             controller.skipForward(seconds: 15)
+                            scheduleOverlayAutoHide()
                         } label: {
                             Text("+15s")
                                 .font(.caption.weight(.semibold))
@@ -792,6 +886,7 @@ struct PlayerView: View {
 
                     Button {
                         controller.retry(useLocalProxy: !controller.isUsingLocalProxy)
+                        scheduleOverlayAutoHide()
                     } label: {
                         Text(controller.isUsingLocalProxy ? "切直连" : "切代理")
                             .font(.caption.weight(.medium))
@@ -807,6 +902,7 @@ struct PlayerView: View {
                     if hasMultipleChoices {
                         Button {
                             showEpisodeSheet = true
+                            scheduleOverlayAutoHide()
                         } label: {
                             Text("选集")
                                 .font(.caption.weight(.medium))
@@ -832,6 +928,9 @@ struct PlayerView: View {
                 )
                 .ignoresSafeArea(edges: .top)
             )
+            .opacity(showImmersiveOverlay ? 1 : 0)
+            .allowsHitTesting(showImmersiveOverlay)
+            .animation(.easeInOut(duration: 0.25), value: showImmersiveOverlay)
         }
     }
 
@@ -872,6 +971,7 @@ struct PlayerView: View {
 
                 Button {
                     controller.toggleVideoGravity()
+                    scheduleOverlayAutoHide()
                 } label: {
                     Text(gravityButtonTitle)
                         .font(.caption.weight(.semibold))
@@ -886,6 +986,7 @@ struct PlayerView: View {
                 if controller.request.kind == .vod {
                     Button {
                         controller.skipForward(seconds: 15)
+                        scheduleOverlayAutoHide()
                     } label: {
                         Text("+15s")
                             .font(.caption.weight(.semibold))
@@ -901,6 +1002,7 @@ struct PlayerView: View {
                 if hasMultipleChoices {
                     Button {
                         showEpisodeSheet = true
+                        scheduleOverlayAutoHide()
                     } label: {
                         Text("选集")
                             .font(.caption.weight(.semibold))
@@ -923,6 +1025,18 @@ struct PlayerView: View {
             }
             .padding(.horizontal, 18)
             .padding(.top, 12)
+            .padding(.bottom, 16)
+            .background(
+                LinearGradient(
+                    colors: [Color.black.opacity(0.58), Color.black.opacity(0.0)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea(edges: .top)
+            )
+            .opacity(showImmersiveOverlay ? 1 : 0)
+            .allowsHitTesting(showImmersiveOverlay)
+            .animation(.easeInOut(duration: 0.25), value: showImmersiveOverlay)
         }
     }
 
@@ -1133,7 +1247,12 @@ struct PlayerView: View {
         ZStack {
             NativeAVPlayerRepresentable(
                 player: controller.player,
-                videoGravity: controller.videoGravity
+                videoGravity: controller.videoGravity,
+                hideSystemChrome: isImmersiveFullScreen,
+                onCanvasTap: {
+                    guard isImmersiveFullScreen else { return }
+                    toggleImmersiveOverlay()
+                }
             )
 
             if controller.isLoading && controller.errorMessage == nil {
@@ -1284,6 +1403,9 @@ struct PlayerView: View {
             ForEach(controller.availableRates, id: \.self) { rate in
                 Button {
                     controller.setRate(rate)
+                    if isImmersiveFullScreen {
+                        scheduleOverlayAutoHide()
+                    }
                 } label: {
                     HStack {
                         Text(formatRate(rate))
@@ -1479,7 +1601,33 @@ struct PlayerView: View {
         }
     }
 
-    // MARK: - 动作
+    // MARK: - 动作与全屏浮层自动隐藏
+
+    private func toggleImmersiveOverlay() {
+        if showImmersiveOverlay {
+            overlayAutoHideTask?.cancel()
+            overlayAutoHideTask = nil
+            showImmersiveOverlay = false
+        } else {
+            revealImmersiveOverlayAndScheduleHide()
+        }
+    }
+
+    private func revealImmersiveOverlayAndScheduleHide() {
+        showImmersiveOverlay = true
+        scheduleOverlayAutoHide()
+    }
+
+    private func scheduleOverlayAutoHide() {
+        overlayAutoHideTask?.cancel()
+        overlayAutoHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            if isImmersiveFullScreen && !showEpisodeSheet {
+                showImmersiveOverlay = false
+            }
+        }
+    }
 
     private func toggleOrientation() {
         HapticManager.shared.tap()
