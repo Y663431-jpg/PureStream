@@ -15,8 +15,11 @@ final class StreamPlayerController: ObservableObject {
     @Published var playbackRate: Float = 1.0
     @Published var isLoading: Bool = true
     @Published var errorMessage: String?
+    @Published var isSlowLoadingWarning: Bool = false
     @Published var isUsingLocalProxy: Bool = false
     @Published var isDirectFallback: Bool = false
+    @Published var isVerticalVideo: Bool = false
+    @Published var videoGravity: AVLayerVideoGravity = .resizeAspect
     @Published private(set) var proxySessionId: String = UUID().uuidString
     @Published private(set) var autoSkippedSeconds: Int = 0
 
@@ -25,8 +28,12 @@ final class StreamPlayerController: ObservableObject {
 
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
+    private var presentationSizeObservation: NSKeyValueObservation?
     private var failObserver: AnyCancellable?
+    private var startupTimeoutTask: Task<Void, Never>?
+    private var trackSizeTask: Task<Void, Never>?
     private var didApplyAutoSkip: Bool = false
+    private var hasManualGravityOverride: Bool = false
 
     init(request: PlaybackRequest) {
         self.request = request
@@ -47,8 +54,17 @@ final class StreamPlayerController: ObservableObject {
         return source.episodes[selectedEpisodeIndex]
     }
 
+    /// 直播流默认跳过本地 m3u8 切片清洗代理，避免直播卡加载；仅对点播（VOD）默认启用
+    var defaultUseLocalProxy: Bool {
+        request.kind == .vod
+    }
+
+    var hasNextSourceLine: Bool {
+        request.playSources.count > 1
+    }
+
     func startInitialPlayback() {
-        loadCurrentEpisode(useLocalProxy: true)
+        loadCurrentEpisode(useLocalProxy: defaultUseLocalProxy)
     }
 
     func selectSource(index: Int) {
@@ -57,14 +73,20 @@ final class StreamPlayerController: ObservableObject {
         let epCount = request.playSources[index].episodes.count
         selectedEpisodeIndex = min(selectedEpisodeIndex, max(0, epCount - 1))
         HapticManager.shared.selection()
-        loadCurrentEpisode(useLocalProxy: true)
+        loadCurrentEpisode(useLocalProxy: defaultUseLocalProxy)
+    }
+
+    func switchToNextSourceLine() {
+        guard request.playSources.count > 1 else { return }
+        let nextIndex = (selectedSourceIndex + 1) % request.playSources.count
+        selectSource(index: nextIndex)
     }
 
     func selectEpisode(index: Int) {
         guard let source = currentSource, source.episodes.indices.contains(index) else { return }
         selectedEpisodeIndex = index
         HapticManager.shared.selection()
-        loadCurrentEpisode(useLocalProxy: true)
+        loadCurrentEpisode(useLocalProxy: defaultUseLocalProxy)
     }
 
     func setRate(_ rate: Float) {
@@ -73,6 +95,12 @@ final class StreamPlayerController: ObservableObject {
         if player.timeControlStatus == .playing || player.rate > 0 {
             player.rate = rate
         }
+        HapticManager.shared.selection()
+    }
+
+    func toggleVideoGravity() {
+        hasManualGravityOverride = true
+        videoGravity = (videoGravity == .resizeAspectFill) ? .resizeAspect : .resizeAspectFill
         HapticManager.shared.selection()
     }
 
@@ -109,7 +137,11 @@ final class StreamPlayerController: ObservableObject {
         clearObservers()
         errorMessage = nil
         isLoading = true
+        isSlowLoadingWarning = false
         isDirectFallback = !useLocalProxy
+        isVerticalVideo = false
+        hasManualGravityOverride = false
+        videoGravity = .resizeAspect
         didApplyAutoSkip = false
         autoSkippedSeconds = 0
 
@@ -128,6 +160,8 @@ final class StreamPlayerController: ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
 
+        // 仅点播启用切片清洗；直播默认跳过递归 m3u8 清洗代理，减少起播延迟与卡加载
+        let shouldCleanAds = (request.kind == .vod) && request.enableHLSAdClean
         let shouldProxy = useLocalProxy && isLikelyHLS(url: rawURL)
         let finalURL: URL
         if shouldProxy {
@@ -135,7 +169,7 @@ final class StreamPlayerController: ObservableObject {
             finalURL = LocalHLSProxy.shared.proxiedURL(
                 for: rawURL,
                 headers: request.headers,
-                cleanAds: request.enableHLSAdClean,
+                cleanAds: shouldCleanAds,
                 sessionId: newSessionId
             )
             isUsingLocalProxy = (finalURL != rawURL)
@@ -152,9 +186,10 @@ final class StreamPlayerController: ObservableObject {
 
         let asset = AVURLAsset(url: finalURL, options: assetOptions.isEmpty ? nil : assetOptions)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 12
+        item.preferredForwardBufferDuration = request.kind == .live ? 4 : 12
 
         observePlayerItem(item)
+        startStartupTimeoutMonitor(for: item)
         player.replaceCurrentItem(with: item)
         player.defaultRate = playbackRate
         player.play()
@@ -177,20 +212,80 @@ final class StreamPlayerController: ObservableObject {
         return lower.contains(".m3u8") || lower.contains("m3u8")
     }
 
+    private func startStartupTimeoutMonitor(for item: AVPlayerItem) {
+        startupTimeoutTask?.cancel()
+        startupTimeoutTask = Task { @MainActor [weak self, weak item] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self, let item else { return }
+            guard self.player.currentItem === item else { return }
+            if item.status != .readyToPlay && self.errorMessage == nil {
+                self.isSlowLoadingWarning = true
+                HapticManager.shared.error()
+            }
+        }
+    }
+
+    private func cancelStartupTimeoutMonitor() {
+        startupTimeoutTask?.cancel()
+        startupTimeoutTask = nil
+        isSlowLoadingWarning = false
+    }
+
+    private func applyDetectedVideoSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        let vertical = size.height > size.width
+        if isVerticalVideo != vertical {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                isVerticalVideo = vertical
+            }
+        }
+        if !hasManualGravityOverride {
+            videoGravity = vertical ? .resizeAspectFill : .resizeAspect
+        }
+    }
+
+    private func inspectAssetVideoTrackSize(for item: AVPlayerItem) {
+        trackSizeTask?.cancel()
+        let asset = item.asset
+        trackSizeTask = Task { [weak self, weak item] in
+            guard let tracks = try? await asset.loadTracks(withMediaType: .video),
+                  let videoTrack = tracks.first else {
+                return
+            }
+            guard let (naturalSize, preferredTransform) = try? await videoTrack.load(.naturalSize, .preferredTransform) else {
+                return
+            }
+            let transformed = naturalSize.applying(preferredTransform)
+            let resolvedSize = CGSize(width: abs(transformed.width), height: abs(transformed.height))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, let item, self.player.currentItem === item else { return }
+                self.applyDetectedVideoSize(resolvedSize)
+            }
+        }
+    }
+
     private func observePlayerItem(_ item: AVPlayerItem) {
         statusObservation = item.observe(\.status, options: [.new, .initial]) { [weak self] observedItem, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 switch observedItem.status {
                 case .readyToPlay:
+                    self.cancelStartupTimeoutMonitor()
                     self.isLoading = false
                     self.errorMessage = nil
                     self.player.defaultRate = self.playbackRate
                     self.applyAutoSkipIntroIfNeeded(for: observedItem)
+                    if observedItem.presentationSize.width > 0 && observedItem.presentationSize.height > 0 {
+                        self.applyDetectedVideoSize(observedItem.presentationSize)
+                    } else {
+                        self.inspectAssetVideoTrackSize(for: observedItem)
+                    }
                     if self.player.timeControlStatus == .playing {
                         self.player.rate = self.playbackRate
                     }
                 case .failed:
+                    self.cancelStartupTimeoutMonitor()
                     self.isLoading = false
                     let detail = observedItem.error?.localizedDescription ?? "流媒体无法解码或源连接超时"
                     self.errorMessage = "加载失败：\(detail)"
@@ -203,6 +298,15 @@ final class StreamPlayerController: ObservableObject {
             }
         }
 
+        presentationSizeObservation = item.observe(\.presentationSize, options: [.new, .initial]) { [weak self] observedItem, _ in
+            let size = observedItem.presentationSize
+            guard size.width > 0, size.height > 0 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.player.currentItem === observedItem else { return }
+                self.applyDetectedVideoSize(size)
+            }
+        }
+
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -212,6 +316,7 @@ final class StreamPlayerController: ObservableObject {
                         self.isLoading = true
                     }
                 case .playing:
+                    self.cancelStartupTimeoutMonitor()
                     self.isLoading = false
                     self.errorMessage = nil
                 case .paused:
@@ -226,6 +331,7 @@ final class StreamPlayerController: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] notification in
                 guard let self else { return }
+                self.cancelStartupTimeoutMonitor()
                 let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
                 self.isLoading = false
                 self.errorMessage = "播放中断：\(err?.localizedDescription ?? "网络连接异常")"
@@ -252,19 +358,26 @@ final class StreamPlayerController: ObservableObject {
     }
 
     private func clearObservers() {
+        startupTimeoutTask?.cancel()
+        startupTimeoutTask = nil
+        trackSizeTask?.cancel()
+        trackSizeTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
         timeControlObservation?.invalidate()
         timeControlObservation = nil
+        presentationSizeObservation?.invalidate()
+        presentationSizeObservation = nil
         failObserver?.cancel()
         failObserver = nil
     }
 }
 
-// MARK: - AVPlayerViewController 封装（硬件解码 + 系统 PiP 画中画）
+// MARK: - AVPlayerViewController 封装（硬件解码 + 系统 PiP 画中画 + 动态 videoGravity）
 
 private struct NativeAVPlayerRepresentable: UIViewControllerRepresentable {
     let player: AVPlayer
+    let videoGravity: AVLayerVideoGravity
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
@@ -274,7 +387,7 @@ private struct NativeAVPlayerRepresentable: UIViewControllerRepresentable {
         controller.showsPlaybackControls = true
         controller.entersFullScreenWhenPlaybackBegins = false
         controller.exitsFullScreenWhenPlaybackEnds = false
-        controller.videoGravity = .resizeAspect
+        controller.videoGravity = videoGravity
         controller.view.backgroundColor = .black
         return controller
     }
@@ -282,6 +395,9 @@ private struct NativeAVPlayerRepresentable: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
         if uiViewController.player !== player {
             uiViewController.player = player
+        }
+        if uiViewController.videoGravity != videoGravity {
+            uiViewController.videoGravity = videoGravity
         }
     }
 }
@@ -295,7 +411,7 @@ struct PlayerView: View {
     @StateObject private var controller: StreamPlayerController
 
     @State private var isLandscape: Bool = false
-    @State private var showEpisodeSheetInLandscape: Bool = false
+    @State private var showEpisodeSheet: Bool = false
 
     init(request: PlaybackRequest) {
         _controller = StateObject(wrappedValue: StreamPlayerController(request: request))
@@ -305,15 +421,27 @@ struct PlayerView: View {
         libraryManager.isFavorite(id: controller.request.favoriteId)
     }
 
+    private var isAspectFill: Bool {
+        controller.videoGravity == .resizeAspectFill
+    }
+
+    private var gravityButtonTitle: String {
+        isAspectFill ? "适应" : "铺满"
+    }
+
+    private var gravityButtonIcon: String {
+        isAspectFill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+    }
+
     private var proxyStatusText: String {
         let stats = hlsProxy.stats(for: controller.proxySessionId)
         var base: String
-        if stats.cleanedSeconds >= 0.5 {
+        if controller.request.kind == .vod && stats.cleanedSeconds >= 0.5 {
             let seconds = Int(stats.cleanedSeconds.rounded())
             base = "本地代理 · 已过滤 \(seconds) 秒"
-        } else if stats.cleanedSegments > 0 {
+        } else if controller.request.kind == .vod && stats.cleanedSegments > 0 {
             base = "本地代理 · 已过滤 \(stats.cleanedSegments) 分片"
-        } else if controller.request.enableHLSAdClean {
+        } else if controller.request.kind == .vod && controller.request.enableHLSAdClean {
             base = "本地代理 · 切片清洗"
         } else {
             base = "本地代理"
@@ -333,6 +461,8 @@ struct PlayerView: View {
 
                 if landscape {
                     landscapeBody
+                } else if controller.isVerticalVideo {
+                    verticalImmersiveBody
                 } else {
                     portraitBody
                 }
@@ -353,9 +483,133 @@ struct PlayerView: View {
             controller.cleanup()
             AppDelegate.updateOrientation(lock: .portrait, request: .portrait)
         }
-        .sheet(isPresented: $showEpisodeSheetInLandscape) {
+        .sheet(isPresented: $showEpisodeSheet) {
             episodePickerSheet
                 .presentationDetents([.medium, .large])
+        }
+    }
+
+    // MARK: - 竖屏沉浸全屏布局（自动适配竖屏主播 / 竖屏短剧，铺满屏幕无黑边）
+
+    private var verticalImmersiveBody: some View {
+        ZStack(alignment: .top) {
+            videoSurface
+                .ignoresSafeArea()
+
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button {
+                        closePlayer()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(controller.request.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        statusSubtitleView
+                    }
+
+                    Spacer()
+
+                    Button {
+                        libraryManager.toggleFavorite(from: controller.request)
+                        HapticManager.shared.impact()
+                    } label: {
+                        Image(systemName: isFavorite ? "star.fill" : "star")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(isFavorite ? .yellow : .white)
+                            .frame(width: 34, height: 34)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                }
+
+                // 顶部轻量悬浮快捷控制条（不遮挡底部原生播放控制栏）
+                HStack(spacing: 6) {
+                    rateMenu(compact: false, translucent: true)
+
+                    Button {
+                        controller.toggleVideoGravity()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: gravityButtonIcon)
+                                .font(.caption2.weight(.medium))
+                            Text(gravityButtonTitle)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 32)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+
+                    if controller.request.kind == .vod {
+                        Button {
+                            controller.skipForward(seconds: 15)
+                        } label: {
+                            Text("+15s")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .padding(.horizontal, 6)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 32)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                    }
+
+                    Button {
+                        controller.retry(useLocalProxy: !controller.isUsingLocalProxy)
+                    } label: {
+                        Text(controller.isUsingLocalProxy ? "切直连" : "切代理")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .padding(.horizontal, 6)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 32)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+
+                    if hasMultipleChoices {
+                        Button {
+                            showEpisodeSheet = true
+                        } label: {
+                            Text("选集")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .padding(.horizontal, 6)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 32)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 12)
+            .background(
+                LinearGradient(
+                    colors: [Color.black.opacity(0.62), Color.black.opacity(0.0)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea(edges: .top)
+            )
         }
     }
 
@@ -366,7 +620,7 @@ struct PlayerView: View {
             videoSurface
                 .ignoresSafeArea()
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button {
                     closePlayer()
                 } label: {
@@ -392,7 +646,20 @@ struct PlayerView: View {
 
                 Spacer()
 
-                rateMenu(compact: true)
+                rateMenu(compact: true, translucent: true)
+
+                Button {
+                    controller.toggleVideoGravity()
+                } label: {
+                    Text(gravityButtonTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 11)
+                        .frame(height: 32)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
 
                 if controller.request.kind == .vod {
                     Button {
@@ -411,7 +678,7 @@ struct PlayerView: View {
 
                 if hasMultipleChoices {
                     Button {
-                        showEpisodeSheetInLandscape = true
+                        showEpisodeSheet = true
                     } label: {
                         Text("选集")
                             .font(.caption.weight(.semibold))
@@ -437,7 +704,7 @@ struct PlayerView: View {
         }
     }
 
-    // MARK: - 竖屏极简影院布局
+    // MARK: - 横屏内容在竖屏下的极简影院布局
 
     private var portraitBody: some View {
         VStack(spacing: 0) {
@@ -458,20 +725,7 @@ struct PlayerView: View {
                         .font(.headline)
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    HStack(spacing: 6) {
-                        if controller.isUsingLocalProxy {
-                            Label(proxyStatusText, systemImage: "shield.lefthalf.filled")
-                                .font(.caption2)
-                                .foregroundStyle(PureTheme.liveDot)
-                                .lineLimit(1)
-                        } else {
-                            let suffix = controller.autoSkippedSeconds > 0 ? " · 已跳片头 \(controller.autoSkippedSeconds)s" : ""
-                            Text((controller.isDirectFallback ? "直连模式" : "原生硬件解码") + suffix)
-                                .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.6))
-                                .lineLimit(1)
-                        }
-                    }
+                    statusSubtitleView
                 }
 
                 Spacer()
@@ -495,24 +749,42 @@ struct PlayerView: View {
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .background(Color.black)
 
-            // 快捷控制条（均分自适应屏幕宽度，点播显示 4 按钮，直播自动隐藏 +15s 显示 3 按钮）
-            HStack(spacing: 8) {
-                rateMenu(compact: false)
+            // 快捷控制条（均分自适应屏幕宽度，包含「铺满/适应」，绝不溢出截断）
+            HStack(spacing: 6) {
+                rateMenu(compact: false, translucent: false)
+
+                Button {
+                    controller.toggleVideoGravity()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: gravityButtonIcon)
+                            .font(.caption2.weight(.medium))
+                        Text(gravityButtonTitle)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 34)
+                    .background(Color.white.opacity(0.1), in: Capsule())
+                }
 
                 if controller.request.kind == .vod {
                     Button {
                         controller.skipForward(seconds: 15)
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
                             Image(systemName: "goforward.15")
                                 .font(.caption2.weight(.semibold))
                             Text("+15s")
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.8)
+                                .minimumScaleFactor(0.75)
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 5)
                         .frame(maxWidth: .infinity)
                         .frame(height: 34)
                         .background(Color.white.opacity(0.12), in: Capsule())
@@ -522,16 +794,16 @@ struct PlayerView: View {
                 Button {
                     toggleOrientation()
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: "rotate.right")
                             .font(.caption2.weight(.medium))
                         Text("横屏")
                             .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                            .minimumScaleFactor(0.75)
                     }
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 5)
                     .frame(maxWidth: .infinity)
                     .frame(height: 34)
                     .background(Color.white.opacity(0.1), in: Capsule())
@@ -540,16 +812,16 @@ struct PlayerView: View {
                 Button {
                     controller.retry(useLocalProxy: !controller.isUsingLocalProxy)
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.caption2.weight(.medium))
                         Text(controller.isUsingLocalProxy ? "切直连" : "切代理")
                             .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                            .minimumScaleFactor(0.75)
                     }
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.white.opacity(0.92))
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 5)
                     .frame(maxWidth: .infinity)
                     .frame(height: 34)
                     .background(Color.white.opacity(0.1), in: Capsule())
@@ -594,25 +866,103 @@ struct PlayerView: View {
         }
     }
 
-    // MARK: - 视频画布与状态浮层
+    private var statusSubtitleView: some View {
+        HStack(spacing: 6) {
+            if controller.isUsingLocalProxy {
+                Label(proxyStatusText, systemImage: "shield.lefthalf.filled")
+                    .font(.caption2)
+                    .foregroundStyle(PureTheme.liveDot)
+                    .lineLimit(1)
+            } else {
+                let modeLabel = controller.request.kind == .live
+                    ? "直播直连 · 硬件解码"
+                    : (controller.isDirectFallback ? "直连模式" : "原生硬件解码")
+                let suffix = controller.autoSkippedSeconds > 0 ? " · 已跳片头 \(controller.autoSkippedSeconds)s" : ""
+                Text(modeLabel + suffix)
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.68))
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    // MARK: - 视频画布与状态浮层（含 6 秒起播超时提示与快速切线）
 
     private var videoSurface: some View {
         ZStack {
-            NativeAVPlayerRepresentable(player: controller.player)
+            NativeAVPlayerRepresentable(
+                player: controller.player,
+                videoGravity: controller.videoGravity
+            )
 
             if controller.isLoading && controller.errorMessage == nil {
-                VStack(spacing: 10) {
-                    ProgressView()
-                        .tint(.white)
-                        .scaleEffect(1.1)
-                    Text("正在缓冲流媒体…")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.8))
+                if controller.isSlowLoadingWarning {
+                    VStack(spacing: 12) {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .tint(.orange)
+                                .controlSize(.small)
+                            Text("当前线路缓慢，建议切换代理或更换线路")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                controller.retry(useLocalProxy: !controller.isUsingLocalProxy)
+                            } label: {
+                                Text(controller.isUsingLocalProxy ? "切换直连" : "切换代理")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background(Color.white, in: Capsule())
+                            }
+
+                            if controller.hasNextSourceLine {
+                                Button {
+                                    controller.switchToNextSourceLine()
+                                } label: {
+                                    Text("更换线路")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(PureTheme.accent, in: Capsule())
+                                }
+                            }
+
+                            Button {
+                                controller.retry(useLocalProxy: controller.isUsingLocalProxy)
+                            } label: {
+                                Text("重试")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(Color.white.opacity(0.18), in: Capsule())
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                    .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 14))
+                    .padding(.horizontal, 18)
+                } else {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(1.1)
+                        Text("正在缓冲流媒体…")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .allowsHitTesting(false)
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                .allowsHitTesting(false)
             }
 
             if let errorMessage = controller.errorMessage {
@@ -626,28 +976,39 @@ struct PlayerView: View {
                         .multilineTextAlignment(.center)
                         .lineLimit(3)
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         Button {
-                            controller.retry(useLocalProxy: true)
+                            controller.retry(useLocalProxy: controller.isUsingLocalProxy)
                         } label: {
                             Text("重试")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.black)
-                                .padding(.horizontal, 18)
+                                .padding(.horizontal, 16)
                                 .padding(.vertical, 8)
                                 .background(Color.white, in: Capsule())
                         }
 
-                        if controller.isUsingLocalProxy {
+                        Button {
+                            controller.retry(useLocalProxy: !controller.isUsingLocalProxy)
+                        } label: {
+                            Text(controller.isUsingLocalProxy ? "直连重试" : "代理重试")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.18), in: Capsule())
+                        }
+
+                        if controller.hasNextSourceLine {
                             Button {
-                                controller.retry(useLocalProxy: false)
+                                controller.switchToNextSourceLine()
                             } label: {
-                                Text("直连重试")
+                                Text("换线路")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 16)
+                                    .padding(.horizontal, 14)
                                     .padding(.vertical, 8)
-                                    .background(Color.white.opacity(0.18), in: Capsule())
+                                    .background(PureTheme.accent, in: Capsule())
                             }
                         }
                     }
@@ -661,7 +1022,7 @@ struct PlayerView: View {
 
     // MARK: - 倍速选择菜单
 
-    private func rateMenu(compact: Bool) -> some View {
+    private func rateMenu(compact: Bool, translucent: Bool) -> some View {
         Menu {
             ForEach(controller.availableRates, id: \.self) { rate in
                 Button {
@@ -680,12 +1041,12 @@ struct PlayerView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .padding(.horizontal, compact ? 12 : 6)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal, compact ? 11 : 5)
                 .frame(maxWidth: compact ? nil : CGFloat.infinity)
-                .frame(height: compact ? 32 : 34)
+                .frame(height: (compact || translucent) ? 32 : 34)
                 .background(
-                    compact ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.white.opacity(0.1)),
+                    translucent ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.white.opacity(0.1)),
                     in: Capsule()
                 )
         }
@@ -789,7 +1150,7 @@ struct PlayerView: View {
             VStack(alignment: .leading, spacing: 6) {
                 infoRow(label: "所属分组", value: channel.group)
                 infoRow(label: "来源配置", value: channel.sourceName)
-                infoRow(label: "切片清洗", value: channel.enableHLSAdClean ? "已开启" : "已关闭")
+                infoRow(label: "拉流策略", value: controller.isUsingLocalProxy ? "本地代理（直播免清洗）" : "直连低延迟（跳过切片清洗）")
                 infoRow(label: "流媒体地址", value: channel.streamURL)
             }
         }
@@ -832,7 +1193,7 @@ struct PlayerView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") {
-                        showEpisodeSheetInLandscape = false
+                        showEpisodeSheet = false
                     }
                 }
             }
