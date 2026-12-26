@@ -160,16 +160,21 @@ final class StreamPlayerController: ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
 
-        // 仅点播启用切片清洗；直播默认跳过递归 m3u8 清洗代理，减少起播延迟与卡加载
+        // 构造合并后的标准浏览器请求头（无论直连还是本地代理都注入标准 UA / Accept / 同源 Referer，解决 ffzy 等 CDN 直连 403）
+        let effectiveHeaders = effectivePlaybackHeaders(for: rawURL)
+
+        // 仅点播启用切片清洗与分片重试代理；直播默认跳过递归 m3u8 清洗代理，减少起播延迟与卡加载
         let shouldCleanAds = (request.kind == .vod) && request.enableHLSAdClean
+        let shouldProxySegments = (request.kind == .vod)
         let shouldProxy = useLocalProxy && isLikelyHLS(url: rawURL)
         let finalURL: URL
         if shouldProxy {
             LocalHLSProxy.shared.ensureStarted()
             finalURL = LocalHLSProxy.shared.proxiedURL(
                 for: rawURL,
-                headers: request.headers,
+                headers: effectiveHeaders,
                 cleanAds: shouldCleanAds,
+                proxySegments: shouldProxySegments,
                 sessionId: newSessionId
             )
             isUsingLocalProxy = (finalURL != rawURL)
@@ -178,15 +183,15 @@ final class StreamPlayerController: ObservableObject {
             isUsingLocalProxy = false
         }
 
-        // 对 AVURLAsset 透传自定义 HTTP Header（AVURLAssetHTTPHeaderFieldsKey），确保分片直连也携带 Referer / UA
+        // 对 AVURLAsset 透传合并后的标准 HTTP Header（AVURLAssetHTTPHeaderFieldsKey），确保直连模式也能正常通过防盗链校验
         var assetOptions: [String: Any] = [:]
-        if !request.headers.isEmpty {
-            assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = request.headers
+        if !effectiveHeaders.isEmpty {
+            assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = effectiveHeaders
         }
 
         let asset = AVURLAsset(url: finalURL, options: assetOptions.isEmpty ? nil : assetOptions)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = request.kind == .live ? 4 : 12
+        item.preferredForwardBufferDuration = request.kind == .live ? 4 : 20
 
         observePlayerItem(item)
         startStartupTimeoutMonitor(for: item)
@@ -205,6 +210,31 @@ final class StreamPlayerController: ObservableObject {
         clearObservers()
         player.pause()
         player.replaceCurrentItem(with: nil)
+    }
+
+    private func effectivePlaybackHeaders(for rawURL: URL) -> [String: String] {
+        var merged = request.headers
+        let existingLowerKeys = Set(merged.keys.map { $0.lowercased() })
+
+        if !existingLowerKeys.contains("user-agent") {
+            merged["User-Agent"] = LocalHLSProxy.defaultBrowserUserAgent
+        }
+        if !existingLowerKeys.contains("accept") {
+            merged["Accept"] = "*/*"
+        }
+        if !existingLowerKeys.contains("accept-language") {
+            merged["Accept-Language"] = "zh-CN,zh-Hans;q=0.9"
+        }
+        if request.kind == .vod,
+           !existingLowerKeys.contains("referer"),
+           let scheme = rawURL.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           let host = rawURL.host?.lowercased(),
+           host != "127.0.0.1" && host != "localhost" {
+            let portSuffix = rawURL.port.map { ":\($0)" } ?? ""
+            merged["Referer"] = "\(scheme)://\(host)\(portSuffix)/"
+        }
+        return merged
     }
 
     private func isLikelyHLS(url: URL) -> Bool {
