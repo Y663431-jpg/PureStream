@@ -10,11 +10,13 @@ final class ImageCacheManager {
     private let diskDirectory: URL
     private let fileManager = FileManager.default
     private let ioQueue = DispatchQueue(label: "com.purestream.imagecache.io", qos: .utility)
+    private let stateLock = NSLock()
+    private var inFlightTasks: [String: Task<UIImage?, Never>] = [:]
     private let session: URLSession
 
     private init() {
-        memoryCache.countLimit = 250
-        memoryCache.totalCostLimit = 60 * 1024 * 1024
+        memoryCache.countLimit = 300
+        memoryCache.totalCostLimit = 80 * 1024 * 1024
 
         let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
@@ -22,9 +24,17 @@ final class ImageCacheManager {
         try? fileManager.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
 
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForRequest = 10
+        config.httpMaximumConnectionsPerHost = 6
         config.urlCache = nil
         session = URLSession(configuration: config)
+    }
+
+    /// 同步读取内存缓存，彻底消除列表滚动复用时的海报闪烁
+    func cachedMemoryImage(for urlString: String?) -> UIImage? {
+        guard let urlString, !urlString.isEmpty else { return nil }
+        let key = cacheKey(for: urlString)
+        return memoryCache.object(forKey: key as NSString)
     }
 
     func loadImage(from urlString: String, headers: [String: String] = [:]) async -> UIImage? {
@@ -33,31 +43,55 @@ final class ImageCacheManager {
             return cached
         }
 
-        let fileURL = diskDirectory.appendingPathComponent(key)
-        if let diskImage = await readDiskImage(at: fileURL) {
-            memoryCache.setObject(diskImage, forKey: key as NSString)
-            return diskImage
+        // 合并相同 URL 的并发请求，避免重复拉取与重复解码
+        stateLock.lock()
+        if let existingTask = inFlightTasks[key] {
+            stateLock.unlock()
+            return await existingTask.value
         }
 
-        guard let url = URL(string: urlString) else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 12
-        for (k, v) in headers {
-            request.setValue(v, forHTTPHeaderField: k)
-        }
+        let task = Task<UIImage?, Never> { [weak self] in
+            guard let self else { return nil }
+            let fileURL = self.diskDirectory.appendingPathComponent(key)
+            if let diskImage = await self.readDiskImage(at: fileURL) {
+                let cost = Int(diskImage.size.width * diskImage.size.height * diskImage.scale * diskImage.scale * 4)
+                self.memoryCache.setObject(diskImage, forKey: key as NSString, cost: max(1, cost))
+                return diskImage
+            }
 
-        do {
-            let (data, response) = try await session.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            guard let url = URL(string: urlString) else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            var hasUA = false
+            for (k, v) in headers {
+                request.setValue(v, forHTTPHeaderField: k)
+                if k.lowercased() == "user-agent" { hasUA = true }
+            }
+            if !hasUA {
+                request.setValue(LocalHLSProxy.defaultBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+            }
+
+            do {
+                let (data, response) = try await self.session.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    return nil
+                }
+                guard let decoded = await self.decodeImageOffMain(from: data) else { return nil }
+                self.memoryCache.setObject(decoded, forKey: key as NSString, cost: max(1, data.count))
+                self.writeDiskData(data, to: fileURL)
+                return decoded
+            } catch {
                 return nil
             }
-            guard let image = UIImage(data: data) else { return nil }
-            memoryCache.setObject(image, forKey: key as NSString, cost: data.count)
-            writeDiskData(data, to: fileURL)
-            return image
-        } catch {
-            return nil
         }
+        inFlightTasks[key] = task
+        stateLock.unlock()
+
+        let result = await task.value
+        stateLock.lock()
+        inFlightTasks.removeValue(forKey: key)
+        stateLock.unlock()
+        return result
     }
 
     func formattedCacheSize() async -> String {
@@ -116,7 +150,21 @@ final class ImageCacheManager {
                     continuation.resume(returning: nil)
                     return
                 }
-                continuation.resume(returning: image)
+                let prepared = image.preparingForDisplay() ?? image
+                continuation.resume(returning: prepared)
+            }
+        }
+    }
+
+    private func decodeImageOffMain(from data: Data) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            ioQueue.async {
+                guard let image = UIImage(data: data) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let prepared = image.preparingForDisplay() ?? image
+                continuation.resume(returning: prepared)
             }
         }
     }
@@ -133,7 +181,7 @@ final class ImageCacheManager {
     }
 }
 
-/// 带本地缓存与极简占位图的远程图片组件（建议放在固定比例占位容器的 overlay 中配合 .clipped() 使用）
+/// 带本地缓存与极简占位图的远程图片组件（内存命中直接同步渲染，滑动零闪烁）
 struct CachedAsyncImage: View {
     let urlString: String?
     var headers: [String: String] = [:]
@@ -143,15 +191,22 @@ struct CachedAsyncImage: View {
     @State private var loadedImage: UIImage?
     @State private var currentURL: String?
 
+    private var displayedImage: UIImage? {
+        if currentURL == urlString, let loadedImage {
+            return loadedImage
+        }
+        return ImageCacheManager.shared.cachedMemoryImage(for: urlString)
+    }
+
     var body: some View {
         Group {
-            if let loadedImage {
+            if let image = displayedImage {
                 if contentMode == .fill {
-                    Image(uiImage: loadedImage)
+                    Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
                 } else {
-                    Image(uiImage: loadedImage)
+                    Image(uiImage: image)
                         .resizable()
                         .scaledToFit()
                 }
@@ -165,6 +220,12 @@ struct CachedAsyncImage: View {
         .task(id: urlString) {
             guard let urlString, !urlString.isEmpty else {
                 loadedImage = nil
+                currentURL = nil
+                return
+            }
+            if let cached = ImageCacheManager.shared.cachedMemoryImage(for: urlString) {
+                loadedImage = cached
+                currentURL = urlString
                 return
             }
             if currentURL != urlString {
@@ -174,6 +235,7 @@ struct CachedAsyncImage: View {
             let image = await ImageCacheManager.shared.loadImage(from: urlString, headers: headers)
             if !Task.isCancelled {
                 loadedImage = image
+                currentURL = urlString
             }
         }
     }

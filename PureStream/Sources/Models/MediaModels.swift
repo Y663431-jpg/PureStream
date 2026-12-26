@@ -316,9 +316,70 @@ struct HistoryRecord: Identifiable, Codable, Hashable {
     var sourceIndex: Int
     var episodeIndex: Int
     var episodeTitle: String
+    var playbackPosition: Double
+    var duration: Double
     var watchedAt: Date
     var liveChannel: LiveChannel?
     var vodItem: VodItem?
+
+    init(
+        id: String,
+        kind: MediaKind,
+        title: String,
+        subtitle: String,
+        coverURL: String?,
+        sourceIndex: Int,
+        episodeIndex: Int,
+        episodeTitle: String,
+        playbackPosition: Double = 0,
+        duration: Double = 0,
+        watchedAt: Date,
+        liveChannel: LiveChannel?,
+        vodItem: VodItem?
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.subtitle = subtitle
+        self.coverURL = coverURL
+        self.sourceIndex = sourceIndex
+        self.episodeIndex = episodeIndex
+        self.episodeTitle = episodeTitle
+        self.playbackPosition = max(0, playbackPosition)
+        self.duration = max(0, duration)
+        self.watchedAt = watchedAt
+        self.liveChannel = liveChannel
+        self.vodItem = vodItem
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, title, subtitle, coverURL
+        case sourceIndex, episodeIndex, episodeTitle
+        case playbackPosition, duration, watchedAt
+        case liveChannel, vodItem
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        kind = try container.decode(MediaKind.self, forKey: .kind)
+        title = try container.decode(String.self, forKey: .title)
+        subtitle = try container.decodeIfPresent(String.self, forKey: .subtitle) ?? ""
+        coverURL = try container.decodeIfPresent(String.self, forKey: .coverURL)
+        sourceIndex = try container.decodeIfPresent(Int.self, forKey: .sourceIndex) ?? 0
+        episodeIndex = try container.decodeIfPresent(Int.self, forKey: .episodeIndex) ?? 0
+        episodeTitle = try container.decodeIfPresent(String.self, forKey: .episodeTitle) ?? ""
+        playbackPosition = max(0, try container.decodeIfPresent(Double.self, forKey: .playbackPosition) ?? 0)
+        duration = max(0, try container.decodeIfPresent(Double.self, forKey: .duration) ?? 0)
+        watchedAt = try container.decodeIfPresent(Date.self, forKey: .watchedAt) ?? Date()
+        liveChannel = try container.decodeIfPresent(LiveChannel.self, forKey: .liveChannel)
+        vodItem = try container.decodeIfPresent(VodItem.self, forKey: .vodItem)
+    }
+
+    var progressRatio: Double {
+        guard duration > 1, playbackPosition > 0 else { return 0 }
+        return min(1, max(0, playbackPosition / duration))
+    }
 }
 
 // MARK: - 播放请求上下文
@@ -332,6 +393,7 @@ struct PlaybackRequest: Identifiable, Hashable {
     let playSources: [VodPlaySource]
     let initialSourceIndex: Int
     let initialEpisodeIndex: Int
+    let initialPositionSeconds: Double
     let headers: [String: String]
     let enableHLSAdClean: Bool
     let autoSkipIntroSeconds: Int
@@ -359,6 +421,7 @@ struct PlaybackRequest: Identifiable, Hashable {
             playSources: [source],
             initialSourceIndex: 0,
             initialEpisodeIndex: 0,
+            initialPositionSeconds: 0,
             headers: channel.headers,
             enableHLSAdClean: channel.enableHLSAdClean,
             autoSkipIntroSeconds: 0,
@@ -367,12 +430,17 @@ struct PlaybackRequest: Identifiable, Hashable {
         )
     }
 
-    static func vod(_ item: VodItem, sourceIndex: Int = 0, episodeIndex: Int = 0) -> PlaybackRequest {
+    static func vod(
+        _ item: VodItem,
+        sourceIndex: Int = 0,
+        episodeIndex: Int = 0,
+        positionSeconds: Double = 0
+    ) -> PlaybackRequest {
         let safeSourceIdx = max(0, min(sourceIndex, max(0, item.playSources.count - 1)))
         let episodeCount = item.playSources.indices.contains(safeSourceIdx) ? item.playSources[safeSourceIdx].episodes.count : 0
         let safeEpIdx = max(0, min(episodeIndex, max(0, episodeCount - 1)))
         return PlaybackRequest(
-            id: "play_vod_\(item.id)_\(safeSourceIdx)_\(safeEpIdx)",
+            id: "play_vod_\(item.id)_\(safeSourceIdx)_\(safeEpIdx)_\(Int(positionSeconds))",
             kind: .vod,
             title: item.title,
             subtitle: item.badgeText,
@@ -380,6 +448,7 @@ struct PlaybackRequest: Identifiable, Hashable {
             playSources: item.playSources,
             initialSourceIndex: safeSourceIdx,
             initialEpisodeIndex: safeEpIdx,
+            initialPositionSeconds: max(0, positionSeconds),
             headers: item.headers,
             enableHLSAdClean: item.enableHLSAdClean,
             autoSkipIntroSeconds: item.autoSkipIntroSeconds,

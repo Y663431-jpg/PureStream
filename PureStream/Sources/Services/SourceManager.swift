@@ -97,19 +97,46 @@ final class SourceManager: ObservableObject {
         liveErrorMessage = nil
         defer { isLoadingLive = false }
 
-        var collected: [LiveChannel] = []
-        var errors: [String] = []
+        // 并发拉取全部已启用的 M3U 直播源，避免单个慢源串行阻塞其他源
+        var resultsByIndex: [Int: [LiveChannel]] = [:]
+        var errorsByIndex: [Int: String] = [:]
 
-        for source in targets {
-            do {
-                let channels = try await fetchLiveChannels(from: source)
-                collected.append(contentsOf: channels)
-            } catch {
-                errors.append("\(source.name)：\(error.localizedDescription)")
+        await withTaskGroup(of: (Int, Result<[LiveChannel], Error>).self) { group in
+            for (index, source) in targets.enumerated() {
+                group.addTask {
+                    do {
+                        let channels = try await self.fetchLiveChannels(from: source)
+                        return (index, .success(channels))
+                    } catch {
+                        return (index, .failure(error))
+                    }
+                }
+            }
+
+            for await (index, outcome) in group {
+                switch outcome {
+                case .success(let channels):
+                    resultsByIndex[index] = channels
+                case .failure(let error):
+                    errorsByIndex[index] = "\(targets[index].name)：\(error.localizedDescription)"
+                }
             }
         }
 
-        self.liveChannels = collected
+        var collected: [LiveChannel] = []
+        var errors: [String] = []
+        for idx in targets.indices {
+            if let list = resultsByIndex[idx] {
+                collected.append(contentsOf: list)
+            }
+            if let err = errorsByIndex[idx] {
+                errors.append(err)
+            }
+        }
+
+        if !collected.isEmpty || self.liveChannels.isEmpty {
+            self.liveChannels = collected
+        }
         if collected.isEmpty && !errors.isEmpty {
             self.liveErrorMessage = errors.joined(separator: "\n")
         }

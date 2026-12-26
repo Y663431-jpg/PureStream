@@ -22,6 +22,7 @@ final class StreamPlayerController: ObservableObject {
     @Published var videoGravity: AVLayerVideoGravity = .resizeAspect
     @Published private(set) var proxySessionId: String = UUID().uuidString
     @Published private(set) var autoSkippedSeconds: Int = 0
+    @Published var toastMessage: String?
 
     let request: PlaybackRequest
     let availableRates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
@@ -30,10 +31,18 @@ final class StreamPlayerController: ObservableObject {
     private var timeControlObservation: NSKeyValueObservation?
     private var presentationSizeObservation: NSKeyValueObservation?
     private var failObserver: AnyCancellable?
+    private var endObserver: AnyCancellable?
+    private var proxyPortObserver: AnyCancellable?
+    private var periodicTimeObserver: Any?
     private var startupTimeoutTask: Task<Void, Never>?
     private var trackSizeTask: Task<Void, Never>?
-    private var didApplyAutoSkip: Bool = false
+    private var toastTask: Task<Void, Never>?
+    private var didApplyInitialSeek: Bool = false
+    private var pendingSeekSeconds: Double?
     private var hasManualGravityOverride: Bool = false
+    private var autoFailedSourceIndices: Set<Int> = []
+    private var lastKnownPosition: Double = 0
+    private var lastKnownDuration: Double = 0
 
     init(request: PlaybackRequest) {
         self.request = request
@@ -41,6 +50,16 @@ final class StreamPlayerController: ObservableObject {
         self.selectedEpisodeIndex = request.initialEpisodeIndex
         self.player.automaticallyWaitsToMinimizeStalling = true
         self.player.allowsExternalPlayback = true
+
+        // 监听本地代理端口变化（锁屏/切后台返回 iOS 重建监听端口时自动无缝续播）
+        self.proxyPortObserver = LocalHLSProxy.shared.$portChangeRevision
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.isUsingLocalProxy, self.currentEpisode != nil else { return }
+                let resume = self.captureCurrentPosition()
+                self.loadCurrentEpisode(useLocalProxy: true, resumeAt: resume > 3 ? resume : nil)
+            }
     }
 
     var currentSource: VodPlaySource? {
@@ -63,30 +82,87 @@ final class StreamPlayerController: ObservableObject {
         request.playSources.count > 1
     }
 
-    func startInitialPlayback() {
-        loadCurrentEpisode(useLocalProxy: defaultUseLocalProxy)
+    var hasNextEpisode: Bool {
+        guard request.kind == .vod, let source = currentSource else { return false }
+        return selectedEpisodeIndex + 1 < source.episodes.count
     }
 
-    func selectSource(index: Int) {
+    func showToast(_ message: String) {
+        toastTask?.cancel()
+        toastMessage = message
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
+            self?.toastMessage = nil
+        }
+    }
+
+    func startInitialPlayback() {
+        autoFailedSourceIndices.removeAll()
+        var resumePos: Double? = nil
+
+        if request.kind == .vod {
+            if request.initialPositionSeconds >= 5 {
+                resumePos = request.initialPositionSeconds
+            } else if let record = LibraryManager.shared.historyRecord(for: request.favoriteId),
+                      record.episodeIndex == selectedEpisodeIndex,
+                      record.playbackPosition >= 5 {
+                let nearEnd = record.duration > 30 && (record.duration - record.playbackPosition) < 15
+                if !nearEnd {
+                    resumePos = record.playbackPosition
+                }
+            }
+        }
+
+        if let resumePos {
+            showToast("已续播至 \(LibraryManager.formatTime(resumePos))")
+        }
+        loadCurrentEpisode(useLocalProxy: defaultUseLocalProxy, resumeAt: resumePos)
+    }
+
+    func selectSource(index: Int, preservePosition: Bool = true) {
         guard request.playSources.indices.contains(index), index != selectedSourceIndex else { return }
+        let savedPos = preservePosition ? captureCurrentPosition() : 0
+        persistCurrentProgress()
         selectedSourceIndex = index
         let epCount = request.playSources[index].episodes.count
         selectedEpisodeIndex = min(selectedEpisodeIndex, max(0, epCount - 1))
         HapticManager.shared.selection()
-        loadCurrentEpisode(useLocalProxy: defaultUseLocalProxy)
+        let resume = (request.kind == .vod && savedPos >= 3) ? savedPos : nil
+        if let name = currentSource?.name {
+            showToast("已切换至 \(name)")
+        }
+        loadCurrentEpisode(useLocalProxy: defaultUseLocalProxy, resumeAt: resume)
     }
 
     func switchToNextSourceLine() {
         guard request.playSources.count > 1 else { return }
         let nextIndex = (selectedSourceIndex + 1) % request.playSources.count
-        selectSource(index: nextIndex)
+        selectSource(index: nextIndex, preservePosition: true)
     }
 
     func selectEpisode(index: Int) {
         guard let source = currentSource, source.episodes.indices.contains(index) else { return }
+        persistCurrentProgress()
+        autoFailedSourceIndices.removeAll()
         selectedEpisodeIndex = index
         HapticManager.shared.selection()
-        loadCurrentEpisode(useLocalProxy: defaultUseLocalProxy)
+        loadCurrentEpisode(useLocalProxy: defaultUseLocalProxy, resumeAt: nil)
+    }
+
+    func playNextEpisode(autoTriggered: Bool = false) {
+        guard hasNextEpisode else { return }
+        let nextIndex = selectedEpisodeIndex + 1
+        persistCurrentProgress(overridePosition: 0)
+        autoFailedSourceIndices.removeAll()
+        selectedEpisodeIndex = nextIndex
+        if !autoTriggered {
+            HapticManager.shared.selection()
+        }
+        if let epTitle = currentEpisode?.title {
+            showToast(autoTriggered ? "已自动连播：\(epTitle)" : "正在播放：\(epTitle)")
+        }
+        loadCurrentEpisode(useLocalProxy: defaultUseLocalProxy, resumeAt: nil)
     }
 
     func setRate(_ rate: Float) {
@@ -106,7 +182,36 @@ final class StreamPlayerController: ObservableObject {
 
     func retry(useLocalProxy: Bool) {
         HapticManager.shared.tap()
-        loadCurrentEpisode(useLocalProxy: useLocalProxy)
+        let savedPos = captureCurrentPosition()
+        let resume = (request.kind == .vod && savedPos >= 3) ? savedPos : nil
+        loadCurrentEpisode(useLocalProxy: useLocalProxy, resumeAt: resume)
+    }
+
+    func captureCurrentPosition() -> Double {
+        let current = player.currentTime().seconds
+        if current.isFinite && current > 0 {
+            lastKnownPosition = current
+        }
+        if let dur = player.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
+            lastKnownDuration = dur
+        }
+        return lastKnownPosition
+    }
+
+    func persistCurrentProgress(overridePosition: Double? = nil) {
+        guard request.kind == .vod else { return }
+        let pos = overridePosition ?? captureCurrentPosition()
+        let dur = lastKnownDuration
+        guard pos >= 3 || overridePosition == 0 else { return }
+        let epTitle = currentEpisode?.title ?? ""
+        LibraryManager.shared.updatePlaybackProgress(
+            recordId: request.favoriteId,
+            sourceIndex: selectedSourceIndex,
+            episodeIndex: selectedEpisodeIndex,
+            episodeTitle: epTitle,
+            position: pos,
+            duration: dur
+        )
     }
 
     func skipForward(seconds: Double = 15) {
@@ -133,7 +238,7 @@ final class StreamPlayerController: ObservableObject {
         return max(0, request.autoSkipIntroSeconds)
     }
 
-    func loadCurrentEpisode(useLocalProxy: Bool) {
+    func loadCurrentEpisode(useLocalProxy: Bool, resumeAt: Double? = nil) {
         clearObservers()
         errorMessage = nil
         isLoading = true
@@ -142,7 +247,10 @@ final class StreamPlayerController: ObservableObject {
         isVerticalVideo = false
         hasManualGravityOverride = false
         videoGravity = .resizeAspect
-        didApplyAutoSkip = false
+        didApplyInitialSeek = false
+        pendingSeekSeconds = resumeAt
+        lastKnownPosition = resumeAt ?? 0
+        lastKnownDuration = 0
         autoSkippedSeconds = 0
 
         let newSessionId = UUID().uuidString
@@ -202,11 +310,17 @@ final class StreamPlayerController: ObservableObject {
         LibraryManager.shared.recordPlayback(
             request: request,
             sourceIndex: selectedSourceIndex,
-            episodeIndex: selectedEpisodeIndex
+            episodeIndex: selectedEpisodeIndex,
+            position: resumeAt
         )
     }
 
     func cleanup() {
+        persistCurrentProgress()
+        toastTask?.cancel()
+        toastTask = nil
+        proxyPortObserver?.cancel()
+        proxyPortObserver = nil
         clearObservers()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -305,7 +419,10 @@ final class StreamPlayerController: ObservableObject {
                     self.isLoading = false
                     self.errorMessage = nil
                     self.player.defaultRate = self.playbackRate
-                    self.applyAutoSkipIntroIfNeeded(for: observedItem)
+                    if observedItem.duration.seconds.isFinite && observedItem.duration.seconds > 0 {
+                        self.lastKnownDuration = observedItem.duration.seconds
+                    }
+                    self.applyInitialSeekOrAutoSkipIfNeeded(for: observedItem)
                     if observedItem.presentationSize.width > 0 && observedItem.presentationSize.height > 0 {
                         self.applyDetectedVideoSize(observedItem.presentationSize)
                     } else {
@@ -317,6 +434,9 @@ final class StreamPlayerController: ObservableObject {
                 case .failed:
                     self.cancelStartupTimeoutMonitor()
                     self.isLoading = false
+                    if self.tryAutoSwitchFallbackSource() {
+                        return
+                    }
                     let detail = observedItem.error?.localizedDescription ?? "流媒体无法解码或源连接超时"
                     self.errorMessage = "加载失败：\(detail)"
                     HapticManager.shared.error()
@@ -351,6 +471,7 @@ final class StreamPlayerController: ObservableObject {
                     self.errorMessage = nil
                 case .paused:
                     self.isLoading = false
+                    self.persistCurrentProgress()
                 @unknown default:
                     break
                 }
@@ -362,26 +483,84 @@ final class StreamPlayerController: ObservableObject {
             .sink { [weak self] notification in
                 guard let self else { return }
                 self.cancelStartupTimeoutMonitor()
+                self.persistCurrentProgress()
                 let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
                 self.isLoading = false
                 self.errorMessage = "播放中断：\(err?.localizedDescription ?? "网络连接异常")"
                 HapticManager.shared.error()
             }
+
+        endObserver = NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime, object: item)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.request.kind == .vod else { return }
+                if self.hasNextEpisode {
+                    self.playNextEpisode(autoTriggered: true)
+                } else {
+                    self.persistCurrentProgress(overridePosition: 0)
+                }
+            }
+
+        if request.kind == .vod {
+            let interval = CMTime(seconds: 5, preferredTimescale: 1)
+            periodicTimeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let secs = time.seconds
+                    guard secs.isFinite, secs >= 3 else { return }
+                    self.lastKnownPosition = secs
+                    if let dur = self.player.currentItem?.duration.seconds, dur.isFinite, dur > 0 {
+                        self.lastKnownDuration = dur
+                    }
+                    self.persistCurrentProgress()
+                }
+            }
+        }
     }
 
-    private func applyAutoSkipIntroIfNeeded(for item: AVPlayerItem) {
-        guard !didApplyAutoSkip else { return }
-        let skipSeconds = effectiveAutoSkipIntroSeconds
-        guard skipSeconds > 0 else { return }
+    private func tryAutoSwitchFallbackSource() -> Bool {
+        guard request.kind == .vod, request.playSources.count > 1 else { return false }
+        autoFailedSourceIndices.insert(selectedSourceIndex)
+        for offset in 1..<request.playSources.count {
+            let candidate = (selectedSourceIndex + offset) % request.playSources.count
+            if !autoFailedSourceIndices.contains(candidate) && !request.playSources[candidate].episodes.isEmpty {
+                let savedPos = lastKnownPosition
+                selectedSourceIndex = candidate
+                let epCount = request.playSources[candidate].episodes.count
+                selectedEpisodeIndex = min(selectedEpisodeIndex, max(0, epCount - 1))
+                let sourceName = request.playSources[candidate].name
+                showToast("原线路不可用，已自动切换至 \(sourceName)")
+                loadCurrentEpisode(useLocalProxy: defaultUseLocalProxy, resumeAt: savedPos >= 3 ? savedPos : nil)
+                return true
+            }
+        }
+        return false
+    }
+
+    private func applyInitialSeekOrAutoSkipIfNeeded(for item: AVPlayerItem) {
+        guard !didApplyInitialSeek else { return }
+        didApplyInitialSeek = true
 
         let duration = item.duration.seconds
-        // 仅当视频总时长未知或明显大于跳过秒数时才执行自动跳过，避免短视频误跳至结尾
-        if duration.isFinite && duration > 0 && duration <= Double(skipSeconds) + 5.0 {
-            didApplyAutoSkip = true
+        if let targetPos = pendingSeekSeconds, targetPos >= 3 {
+            pendingSeekSeconds = nil
+            var clamped = targetPos
+            if duration.isFinite && duration > 10 {
+                clamped = min(targetPos, max(0, duration - 5))
+            }
+            let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+            player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
             return
         }
 
-        didApplyAutoSkip = true
+        let skipSeconds = effectiveAutoSkipIntroSeconds
+        guard skipSeconds > 0 else { return }
+
+        // 仅当视频总时长未知或明显大于跳过秒数时才执行自动跳过，避免短视频误跳至结尾
+        if duration.isFinite && duration > 0 && duration <= Double(skipSeconds) + 5.0 {
+            return
+        }
+
         autoSkippedSeconds = skipSeconds
         let target = CMTime(seconds: Double(skipSeconds), preferredTimescale: 600)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -400,6 +579,12 @@ final class StreamPlayerController: ObservableObject {
         presentationSizeObservation = nil
         failObserver?.cancel()
         failObserver = nil
+        endObserver?.cancel()
+        endObserver = nil
+        if let token = periodicTimeObserver {
+            player.removeTimeObserver(token)
+            periodicTimeObserver = nil
+        }
     }
 }
 
@@ -436,12 +621,14 @@ private struct NativeAVPlayerRepresentable: UIViewControllerRepresentable {
 
 struct PlayerView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var libraryManager: LibraryManager
     @EnvironmentObject private var hlsProxy: LocalHLSProxy
     @StateObject private var controller: StreamPlayerController
 
     @State private var isLandscape: Bool = false
     @State private var showEpisodeSheet: Bool = false
+    @State private var reverseEpisodeOrder: Bool = false
 
     init(request: PlaybackRequest) {
         _controller = StateObject(wrappedValue: StreamPlayerController(request: request))
@@ -512,6 +699,11 @@ struct PlayerView: View {
         .onDisappear {
             controller.cleanup()
             AppDelegate.updateOrientation(lock: .portrait, request: .portrait)
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background || phase == .inactive {
+                controller.persistCurrentProgress()
+            }
         }
         .sheet(isPresented: $showEpisodeSheet) {
             episodePickerSheet
@@ -779,86 +971,98 @@ struct PlayerView: View {
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .background(Color.black)
 
-            // 快捷控制条（均分自适应屏幕宽度，包含「铺满/适应」，绝不溢出截断）
-            HStack(spacing: 6) {
-                rateMenu(compact: false, translucent: false)
+            // 快捷控制条（横向自适应胶囊，每个按钮文字 100% 完整展示，绝不再被挤压成「...」）
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    rateMenu(compact: true, translucent: false)
 
-                Button {
-                    controller.toggleVideoGravity()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: gravityButtonIcon)
-                            .font(.caption2.weight(.medium))
-                        Text(gravityButtonTitle)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                    }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 5)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 34)
-                    .background(Color.white.opacity(0.1), in: Capsule())
-                }
-
-                if controller.request.kind == .vod {
                     Button {
-                        controller.skipForward(seconds: 15)
+                        controller.toggleVideoGravity()
                     } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "goforward.15")
-                                .font(.caption2.weight(.semibold))
-                            Text("+15s")
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
+                        HStack(spacing: 4) {
+                            Image(systemName: gravityButtonIcon)
+                                .font(.caption2.weight(.medium))
+                            Text(gravityButtonTitle)
                         }
-                        .font(.caption.weight(.semibold))
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 5)
-                        .frame(maxWidth: .infinity)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 12)
                         .frame(height: 34)
-                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .background(Color.white.opacity(0.11), in: Capsule())
                     }
-                }
 
-                Button {
-                    toggleOrientation()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "rotate.right")
-                            .font(.caption2.weight(.medium))
-                        Text("横屏")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
+                    if controller.request.kind == .vod {
+                        Button {
+                            controller.skipForward(seconds: 15)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "goforward.15")
+                                    .font(.caption2.weight(.semibold))
+                                Text("+15s")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                            .background(Color.white.opacity(0.12), in: Capsule())
+                        }
                     }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 5)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 34)
-                    .background(Color.white.opacity(0.1), in: Capsule())
-                }
 
-                Button {
-                    controller.retry(useLocalProxy: !controller.isUsingLocalProxy)
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.caption2.weight(.medium))
-                        Text(controller.isUsingLocalProxy ? "切直连" : "切代理")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
+                    if controller.hasNextEpisode {
+                        Button {
+                            controller.playNextEpisode(autoTriggered: false)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "forward.end.fill")
+                                    .font(.caption2.weight(.medium))
+                                Text("下一集")
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                            .background(Color.white.opacity(0.11), in: Capsule())
+                        }
                     }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .padding(.horizontal, 5)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 34)
-                    .background(Color.white.opacity(0.1), in: Capsule())
+
+                    Button {
+                        toggleOrientation()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "rotate.right")
+                                .font(.caption2.weight(.medium))
+                            Text("横屏")
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+                        .background(Color.white.opacity(0.11), in: Capsule())
+                    }
+
+                    Button {
+                        controller.retry(useLocalProxy: !controller.isUsingLocalProxy)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.caption2.weight(.medium))
+                            Text(controller.isUsingLocalProxy ? "切直连" : "切代理")
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+                        .background(Color.white.opacity(0.11), in: Capsule())
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
 
             Divider().overlay(Color.white.opacity(0.1))
 
@@ -897,9 +1101,16 @@ struct PlayerView: View {
     }
 
     private var statusSubtitleView: some View {
-        HStack(spacing: 6) {
+        let sourcePrefix: String = {
+            if controller.request.kind == .vod, let name = controller.currentSource?.name, !name.isEmpty {
+                return "\(name) · "
+            }
+            return ""
+        }()
+
+        return HStack(spacing: 6) {
             if controller.isUsingLocalProxy {
-                Label(proxyStatusText, systemImage: "shield.lefthalf.filled")
+                Label(sourcePrefix + proxyStatusText, systemImage: "shield.lefthalf.filled")
                     .font(.caption2)
                     .foregroundStyle(PureTheme.liveDot)
                     .lineLimit(1)
@@ -908,7 +1119,7 @@ struct PlayerView: View {
                     ? "直播直连 · 硬件解码"
                     : (controller.isDirectFallback ? "直连模式" : "原生硬件解码")
                 let suffix = controller.autoSkippedSeconds > 0 ? " · 已跳片头 \(controller.autoSkippedSeconds)s" : ""
-                Text(modeLabel + suffix)
+                Text(sourcePrefix + modeLabel + suffix)
                     .font(.caption2)
                     .foregroundStyle(.white.opacity(0.68))
                     .lineLimit(1)
@@ -1047,7 +1258,23 @@ struct PlayerView: View {
                 .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 16))
                 .padding(20)
             }
+
+            if let toast = controller.toastMessage {
+                VStack {
+                    Text(toast)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Color.black.opacity(0.76), in: Capsule())
+                        .padding(.top, 10)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
         }
+        .animation(.easeInOut(duration: 0.2), value: controller.toastMessage)
     }
 
     // MARK: - 倍速选择菜单
@@ -1072,9 +1299,10 @@ struct PlayerView: View {
                 .foregroundStyle(.white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-                .padding(.horizontal, compact ? 11 : 5)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, compact ? 12 : 5)
                 .frame(maxWidth: compact ? nil : CGFloat.infinity)
-                .frame(height: (compact || translucent) ? 32 : 34)
+                .frame(height: translucent ? 32 : 34)
                 .background(
                     translucent ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.white.opacity(0.1)),
                     in: Capsule()
@@ -1131,20 +1359,40 @@ struct PlayerView: View {
     }
 
     private func episodeGridSection(source: VodPlaySource) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let indexedEpisodes = Array(source.episodes.enumerated())
+        let displayEpisodes = reverseEpisodeOrder ? Array(indexedEpisodes.reversed()) : indexedEpisodes
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("选集")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.85))
                 Spacer()
+                if source.episodes.count > 1 {
+                    Button {
+                        reverseEpisodeOrder.toggle()
+                        HapticManager.shared.selection()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(reverseEpisodeOrder ? "倒序" : "正序")
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.1), in: Capsule())
+                    }
+                }
                 Text("共 \(source.episodes.count) 集")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.5))
             }
 
-            let columns = [GridItem(.adaptive(minimum: 78), spacing: 8)]
+            let columns = [GridItem(.adaptive(minimum: 84), spacing: 8)]
             LazyVGrid(columns: columns, spacing: 8) {
-                ForEach(Array(source.episodes.enumerated()), id: \.element.id) { idx, ep in
+                ForEach(displayEpisodes, id: \.element.id) { idx, ep in
                     let selected = idx == controller.selectedEpisodeIndex
                     Button {
                         controller.selectEpisode(index: idx)
@@ -1153,8 +1401,9 @@ struct PlayerView: View {
                             .font(.caption.weight(selected ? .semibold : .regular))
                             .foregroundStyle(selected ? .black : .white.opacity(0.85))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.72)
                             .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 10)
                             .background(
                                 selected ? Color.white : Color(red: 22/255, green: 22/255, blue: 24/255),

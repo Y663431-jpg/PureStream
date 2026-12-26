@@ -9,6 +9,7 @@ struct LiveTabView: View {
     @State private var searchText: String = ""
     @State private var selectedGroup: String = "全部"
     @State private var hasLoadedOnce: Bool = false
+    @State private var lastM3USourcesSnapshot: [MediaSource] = []
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -73,14 +74,23 @@ struct LiveTabView: View {
                 }
             }
             .task {
+                lastM3USourcesSnapshot = sourceManager.enabledM3USources
                 if !hasLoadedOnce {
                     hasLoadedOnce = true
                     await sourceManager.refreshLiveChannels()
                 }
             }
             .onChange(of: sourceManager.sources) { _ in
+                let latestM3U = sourceManager.enabledM3USources
+                guard latestM3U != lastM3USourcesSnapshot else { return }
+                lastM3USourcesSnapshot = latestM3U
                 Task {
                     await sourceManager.refreshLiveChannels()
+                }
+            }
+            .onChange(of: sourceManager.liveChannels) { _ in
+                if selectedGroup != "全部" && !groups.contains(selectedGroup) {
+                    selectedGroup = "全部"
                 }
             }
         }

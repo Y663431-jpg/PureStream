@@ -11,6 +11,7 @@ final class LibraryManager: ObservableObject {
     private let favoritesURL: URL
     private let historyURL: URL
     private let maxHistoryCount = 100
+    private let ioQueue = DispatchQueue(label: "com.purestream.library.io", qos: .utility)
 
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -62,9 +63,23 @@ final class LibraryManager: ObservableObject {
         saveFavorites()
     }
 
-    // MARK: - 播放历史
+    // MARK: - 播放历史与进度记忆
 
-    func recordPlayback(request: PlaybackRequest, sourceIndex: Int, episodeIndex: Int) {
+    func historyRecord(for recordId: String) -> HistoryRecord? {
+        history.first { $0.id == recordId }
+    }
+
+    func historyRecord(forVod vod: VodItem) -> HistoryRecord? {
+        history.first { $0.id == "vod_\(vod.id)" }
+    }
+
+    func recordPlayback(
+        request: PlaybackRequest,
+        sourceIndex: Int,
+        episodeIndex: Int,
+        position: Double? = nil,
+        duration: Double? = nil
+    ) {
         let episodeTitle: String
         if request.playSources.indices.contains(sourceIndex),
            request.playSources[sourceIndex].episodes.indices.contains(episodeIndex) {
@@ -74,6 +89,11 @@ final class LibraryManager: ObservableObject {
         }
 
         let recordId = request.favoriteId
+        let existing = history.first { $0.id == recordId }
+        let sameEpisode = existing?.episodeIndex == episodeIndex && existing?.sourceIndex == sourceIndex
+        let resolvedPosition = position ?? (sameEpisode ? (existing?.playbackPosition ?? 0) : 0)
+        let resolvedDuration = duration ?? (sameEpisode ? (existing?.duration ?? 0) : 0)
+
         let record = HistoryRecord(
             id: recordId,
             kind: request.kind,
@@ -83,6 +103,8 @@ final class LibraryManager: ObservableObject {
             sourceIndex: sourceIndex,
             episodeIndex: episodeIndex,
             episodeTitle: episodeTitle,
+            playbackPosition: resolvedPosition,
+            duration: resolvedDuration,
             watchedAt: Date(),
             liveChannel: request.liveChannel,
             vodItem: request.vodItem
@@ -94,6 +116,43 @@ final class LibraryManager: ObservableObject {
             history = Array(history.prefix(maxHistoryCount))
         }
         saveHistory()
+    }
+
+    func updatePlaybackProgress(
+        recordId: String,
+        sourceIndex: Int,
+        episodeIndex: Int,
+        episodeTitle: String,
+        position: Double,
+        duration: Double
+    ) {
+        guard position.isFinite, position >= 0 else { return }
+        guard let idx = history.firstIndex(where: { $0.id == recordId }) else { return }
+        var updated = history[idx]
+        updated.sourceIndex = sourceIndex
+        updated.episodeIndex = episodeIndex
+        if !episodeTitle.isEmpty {
+            updated.episodeTitle = episodeTitle
+        }
+        updated.playbackPosition = position
+        if duration.isFinite && duration > 0 {
+            updated.duration = duration
+        }
+        updated.watchedAt = Date()
+        history[idx] = updated
+        saveHistory()
+    }
+
+    static func formatTime(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds > 0 else { return "00:00" }
+        let total = Int(seconds.rounded(.down))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
     }
 
     func removeHistory(id: String) {
@@ -120,14 +179,22 @@ final class LibraryManager: ObservableObject {
     }
 
     private func saveFavorites() {
-        if let data = try? JSONEncoder().encode(favorites) {
-            try? data.write(to: favoritesURL, options: .atomic)
+        let snapshot = favorites
+        let targetURL = favoritesURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: targetURL, options: .atomic)
+            }
         }
     }
 
     private func saveHistory() {
-        if let data = try? JSONEncoder().encode(history) {
-            try? data.write(to: historyURL, options: .atomic)
+        let snapshot = history
+        let targetURL = historyURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: targetURL, options: .atomic)
+            }
         }
     }
 }

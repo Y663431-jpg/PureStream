@@ -5,12 +5,17 @@ struct VodDetailSheet: View {
     @EnvironmentObject private var libraryManager: LibraryManager
 
     let vod: VodItem
-    let onSelectEpisode: (Int, Int) -> Void
+    let onSelectEpisode: (Int, Int, Double) -> Void
 
     @State private var selectedSourceIndex: Int = 0
+    @State private var reverseOrder: Bool = false
 
     private var isFavorite: Bool {
         libraryManager.isFavorite(id: "vod_\(vod.id)")
+    }
+
+    private var historyRecord: HistoryRecord? {
+        libraryManager.historyRecord(forVod: vod)
     }
 
     private var currentSource: VodPlaySource? {
@@ -66,6 +71,11 @@ struct VodDetailSheet: View {
                     Button("关闭") {
                         dismiss()
                     }
+                }
+            }
+            .onAppear {
+                if let record = historyRecord, vod.playSources.indices.contains(record.sourceIndex) {
+                    selectedSourceIndex = record.sourceIndex
                 }
             }
         }
@@ -124,15 +134,31 @@ struct VodDetailSheet: View {
     }
 
     private var actionButtons: some View {
-        HStack(spacing: 12) {
+        let resumeLabel: String = {
+            if let record = historyRecord {
+                let timePart = record.playbackPosition >= 5 ? " · \(LibraryManager.formatTime(record.playbackPosition))" : ""
+                return "续看 \(record.episodeTitle)\(timePart)"
+            }
+            return "立即播放"
+        }()
+
+        return HStack(spacing: 12) {
             Button {
                 HapticManager.shared.tap()
-                onSelectEpisode(selectedSourceIndex, 0)
+                if let record = historyRecord {
+                    let safeSource = vod.playSources.indices.contains(record.sourceIndex) ? record.sourceIndex : selectedSourceIndex
+                    onSelectEpisode(safeSource, record.episodeIndex, record.playbackPosition)
+                } else {
+                    onSelectEpisode(selectedSourceIndex, 0, 0)
+                }
             } label: {
-                Label("立即播放", systemImage: "play.fill")
+                Label(resumeLabel, systemImage: "play.fill")
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .foregroundStyle(PureTheme.invertedText)
                     .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 12)
                     .background(Color.primary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
@@ -196,12 +222,33 @@ struct VodDetailSheet: View {
     }
 
     private func episodesSection(source: VodPlaySource) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let indexed = Array(source.episodes.enumerated())
+        let displayed = reverseOrder ? Array(indexed.reversed()) : indexed
+        let watchedEpIndex = historyRecord?.episodeIndex
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("选集播放")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
                 Spacer()
+                if source.episodes.count > 1 {
+                    Button {
+                        reverseOrder.toggle()
+                        HapticManager.shared.selection()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(reverseOrder ? "倒序" : "正序")
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(PureTheme.cardBackground, in: Capsule())
+                    }
+                }
                 Text("共 \(source.episodes.count) 集")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -209,22 +256,25 @@ struct VodDetailSheet: View {
 
             let columns = [GridItem(.adaptive(minimum: 84), spacing: 8)]
             LazyVGrid(columns: columns, spacing: 8) {
-                ForEach(Array(source.episodes.enumerated()), id: \.element.id) { idx, ep in
+                ForEach(displayed, id: \.element.id) { idx, ep in
+                    let isLastWatched = (watchedEpIndex == idx)
                     Button {
                         HapticManager.shared.tap()
-                        onSelectEpisode(selectedSourceIndex, idx)
+                        let resumePos = isLastWatched ? (historyRecord?.playbackPosition ?? 0) : 0
+                        onSelectEpisode(selectedSourceIndex, idx, resumePos)
                     } label: {
                         Text(ep.title)
-                            .font(.caption)
-                            .foregroundStyle(.primary)
+                            .font(.caption.weight(isLastWatched ? .semibold : .regular))
+                            .foregroundStyle(isLastWatched ? PureTheme.accent : .primary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.72)
                             .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 10)
                             .background(PureTheme.cardBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .overlay {
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(PureTheme.hairlineBorder, lineWidth: 0.7)
+                                    .strokeBorder(isLastWatched ? PureTheme.accent.opacity(0.6) : PureTheme.hairlineBorder, lineWidth: isLastWatched ? 1.1 : 0.7)
                             }
                     }
                 }

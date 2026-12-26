@@ -20,6 +20,11 @@ struct MoviesTabView: View {
     @State private var errorMessage: String?
 
     @State private var selectedVodForDetail: VodItem?
+    @State private var pendingPlayback: PlaybackRequest?
+    @State private var loadTask: Task<Void, Never>?
+    @State private var loadMoreTask: Task<Void, Never>?
+    @State private var requestToken: Int = 0
+    @State private var lastCMSSourcesSnapshot: [MediaSource] = []
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -58,12 +63,12 @@ struct MoviesTabView: View {
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "输入关键词搜索当前 CMS 源")
             .onSubmit(of: .search) {
                 activeKeyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-                Task { await reloadVideos() }
+                scheduleReload(includeCategories: false)
             }
             .onChange(of: searchText) { newValue in
                 if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !activeKeyword.isEmpty {
                     activeKeyword = ""
-                    Task { await reloadVideos() }
+                    scheduleReload(includeCategories: false)
                 }
             }
             .toolbar {
@@ -76,7 +81,7 @@ struct MoviesTabView: View {
                                     selectedCategoryId = nil
                                     categories = []
                                     HapticManager.shared.selection()
-                                    Task { await loadSourceAndVideos() }
+                                    scheduleReload(includeCategories: true)
                                 } label: {
                                     HStack {
                                         Text(source.name)
@@ -101,38 +106,56 @@ struct MoviesTabView: View {
                     }
                 }
             }
-            .sheet(item: $selectedVodForDetail) { vod in
-                VodDetailSheet(vod: vod) { sourceIndex, episodeIndex in
+            .sheet(item: $selectedVodForDetail, onDismiss: {
+                if let next = pendingPlayback {
+                    pendingPlayback = nil
+                    onPlay(next)
+                }
+            }) { vod in
+                VodDetailSheet(vod: vod) { sourceIndex, episodeIndex, position in
+                    pendingPlayback = .vod(
+                        vod,
+                        sourceIndex: sourceIndex,
+                        episodeIndex: episodeIndex,
+                        positionSeconds: position
+                    )
                     selectedVodForDetail = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        onPlay(.vod(vod, sourceIndex: sourceIndex, episodeIndex: episodeIndex))
-                    }
                 }
                 .presentationDetents([.medium, .large])
             }
             .task {
+                lastCMSSourcesSnapshot = cmsSources
                 if selectedSourceId == nil {
                     selectedSourceId = cmsSources.first?.id
                 }
                 if items.isEmpty && activeSource != nil {
-                    await loadSourceAndVideos()
+                    scheduleReload(includeCategories: true)
                 }
             }
             .onChange(of: sourceManager.sources) { _ in
+                let latestCMS = cmsSources
+                guard latestCMS != lastCMSSourcesSnapshot else { return }
+                lastCMSSourcesSnapshot = latestCMS
                 if let current = selectedSourceId,
-                   !cmsSources.contains(where: { $0.id == current }) {
-                    selectedSourceId = cmsSources.first?.id
+                   !latestCMS.contains(where: { $0.id == current }) {
+                    selectedSourceId = latestCMS.first?.id
                     categories = []
                     selectedCategoryId = nil
                 } else if selectedSourceId == nil {
-                    selectedSourceId = cmsSources.first?.id
+                    selectedSourceId = latestCMS.first?.id
                 }
                 if activeSource != nil {
-                    Task { await loadSourceAndVideos() }
+                    scheduleReload(includeCategories: true)
                 } else {
+                    loadTask?.cancel()
+                    loadMoreTask?.cancel()
                     items = []
                     categories = []
                 }
+            }
+            .onDisappear {
+                loadTask?.cancel()
+                loadMoreTask?.cancel()
             }
         }
     }
@@ -158,16 +181,18 @@ struct MoviesTabView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 categoryChip(title: "全部", isSelected: selectedCategoryId == nil) {
+                    guard selectedCategoryId != nil else { return }
                     selectedCategoryId = nil
                     HapticManager.shared.selection()
-                    Task { await reloadVideos() }
+                    scheduleReload(includeCategories: false)
                 }
 
                 ForEach(categories) { category in
                     categoryChip(title: category.name, isSelected: selectedCategoryId == category.id) {
+                        guard selectedCategoryId != category.id else { return }
                         selectedCategoryId = category.id
                         HapticManager.shared.selection()
-                        Task { await reloadVideos() }
+                        scheduleReload(includeCategories: false)
                     }
                 }
             }
@@ -242,7 +267,16 @@ struct MoviesTabView: View {
                                 selectedVodForDetail = vod
                             },
                             onQuickPlay: {
-                                onPlay(.vod(vod, sourceIndex: 0, episodeIndex: 0))
+                                if let record = libraryManager.historyRecord(forVod: vod) {
+                                    onPlay(.vod(
+                                        vod,
+                                        sourceIndex: record.sourceIndex,
+                                        episodeIndex: record.episodeIndex,
+                                        positionSeconds: record.playbackPosition
+                                    ))
+                                } else {
+                                    onPlay(.vod(vod, sourceIndex: 0, episodeIndex: 0))
+                                }
                             },
                             onToggleFavorite: {
                                 libraryManager.toggleFavorite(vod: vod)
@@ -290,23 +324,55 @@ struct MoviesTabView: View {
         }
     }
 
-    // MARK: - CMS 数据请求与触底分页
+    // MARK: - CMS 数据请求与触底分页（带请求令牌取消，防止快切分类/搜索时旧响应覆盖新结果）
 
-    private func loadSourceAndVideos() async {
+    private func scheduleReload(includeCategories: Bool) {
+        loadTask?.cancel()
+        loadMoreTask?.cancel()
+        isLoadingMore = false
+        requestToken += 1
+        let token = requestToken
+        loadTask = Task {
+            if includeCategories {
+                await loadSourceAndVideos(token: token)
+            } else {
+                await reloadVideos(token: token)
+            }
+        }
+    }
+
+    private func loadSourceAndVideos(token: Int? = nil) async {
         guard let source = activeSource else { return }
+        let activeToken = token ?? {
+            requestToken += 1
+            return requestToken
+        }()
         if let fetchedCategories = try? await sourceManager.fetchCMSCategories(from: source),
+           !Task.isCancelled,
+           activeToken == requestToken,
            !fetchedCategories.isEmpty {
             categories = fetchedCategories
         }
-        await reloadVideos()
+        guard !Task.isCancelled, activeToken == requestToken else { return }
+        await reloadVideos(token: activeToken)
     }
 
-    private func reloadVideos() async {
+    private func reloadVideos(token: Int? = nil) async {
         guard let source = activeSource else { return }
+        let activeToken: Int
+        if let token {
+            activeToken = token
+        } else {
+            loadTask?.cancel()
+            loadMoreTask?.cancel()
+            isLoadingMore = false
+            requestToken += 1
+            activeToken = requestToken
+        }
+
         isLoadingInitial = true
         errorMessage = nil
         currentPage = 1
-        defer { isLoadingInitial = false }
 
         do {
             let result = try await sourceManager.fetchCMSVideos(
@@ -315,15 +381,19 @@ struct MoviesTabView: View {
                 keyword: activeKeyword,
                 categoryId: selectedCategoryId
             )
+            guard !Task.isCancelled, activeToken == requestToken else { return }
             items = result.items
             currentPage = result.page
             totalPages = result.pageCount
             if categories.isEmpty && !result.categories.isEmpty {
                 categories = result.categories
             }
+            isLoadingInitial = false
         } catch {
+            guard !Task.isCancelled, activeToken == requestToken else { return }
             errorMessage = "加载失败：\(error.localizedDescription)"
             items = []
+            isLoadingInitial = false
         }
     }
 
@@ -335,25 +405,36 @@ struct MoviesTabView: View {
             return
         }
 
+        let activeToken = requestToken
         isLoadingMore = true
-        defer { isLoadingMore = false }
-
         let nextPage = currentPage + 1
-        do {
-            let result = try await sourceManager.fetchCMSVideos(
-                from: source,
-                page: nextPage,
-                keyword: activeKeyword,
-                categoryId: selectedCategoryId
-            )
-            let existingIds = Set(items.map(\.id))
-            let newItems = result.items.filter { !existingIds.contains($0.id) }
-            items.append(contentsOf: newItems)
-            currentPage = nextPage
-            totalPages = result.pageCount
-        } catch {
-            // 分页失败静默保留已有列表，不清空数据
+
+        let task = Task {
+            do {
+                let result = try await sourceManager.fetchCMSVideos(
+                    from: source,
+                    page: nextPage,
+                    keyword: activeKeyword,
+                    categoryId: selectedCategoryId
+                )
+                guard !Task.isCancelled, activeToken == requestToken else {
+                    isLoadingMore = false
+                    return
+                }
+                let existingIds = Set(items.map(\.id))
+                let newItems = result.items.filter { !existingIds.contains($0.id) }
+                items.append(contentsOf: newItems)
+                currentPage = nextPage
+                totalPages = result.pageCount
+                isLoadingMore = false
+            } catch {
+                if activeToken == requestToken {
+                    isLoadingMore = false
+                }
+            }
         }
+        loadMoreTask = task
+        await task.value
     }
 }
 

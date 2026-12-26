@@ -22,6 +22,7 @@ final class LocalHLSProxy: ObservableObject {
 
     @Published private(set) var isRunning: Bool = false
     @Published private(set) var listeningPort: UInt16 = 0
+    @Published private(set) var portChangeRevision: Int = 0
     @Published private(set) var totalCleanedBlocks: Int = 0
     @Published private(set) var totalCleanedSeconds: Double = 0
     @Published private(set) var sessionStats: [String: HLSProxyCleanStats] = [:]
@@ -33,7 +34,7 @@ final class LocalHLSProxy: ObservableObject {
         let cleanAds: Bool
         let proxySegments: Bool
         let sessionId: String
-        let createdAt: Date
+        var lastAccessedAt: Date
     }
 
     /// 跟踪单次 HTTP 请求的上游任务与取消状态，防止切集/快进时残留重试浪费流量
@@ -72,9 +73,10 @@ final class LocalHLSProxy: ObservableObject {
     private let lock = NSLock()
     private var listener: NWListener?
     private var currentPort: UInt16 = 0
+    private var preferredPort: UInt16 = 0
     private var routes: [String: ProxyRoute] = [:]
     private var processedPlaylistsBySession: [String: Set<String>] = [:]
-    private let maxStoredRoutes = 300
+    private let maxStoredRoutes = 600
     private let playlistSession: URLSession
     private let segmentSession: URLSession
 
@@ -131,11 +133,19 @@ final class LocalHLSProxy: ObservableObject {
         }
     }
 
-    private func startListenerLocked() {
+    private func startListenerLocked(allowPreferredPort: Bool = true) {
+        self.listener?.cancel()
+        self.listener = nil
+
+        lock.lock()
+        let tryPort = allowPreferredPort ? preferredPort : 0
+        lock.unlock()
+
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+            let desiredPort: NWEndpoint.Port = (tryPort > 0) ? (NWEndpoint.Port(rawValue: tryPort) ?? .any) : .any
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: desiredPort)
 
             let newListener = try NWListener(using: params)
             newListener.stateUpdateHandler = { [weak self] state in
@@ -144,13 +154,35 @@ final class LocalHLSProxy: ObservableObject {
                 case .ready:
                     let boundPort = newListener.port?.rawValue ?? 0
                     self.lock.lock()
+                    let previousPreferred = self.preferredPort
                     self.currentPort = boundPort
+                    if boundPort > 0 {
+                        self.preferredPort = boundPort
+                    }
+                    let didPortChange = (previousPreferred > 0 && boundPort > 0 && previousPreferred != boundPort)
                     self.lock.unlock()
                     DispatchQueue.main.async {
                         self.isRunning = boundPort > 0
                         self.listeningPort = boundPort
+                        if didPortChange {
+                            self.portChangeRevision += 1
+                        }
                     }
-                case .failed, .cancelled:
+                case .failed:
+                    self.lock.lock()
+                    self.currentPort = 0
+                    self.lock.unlock()
+                    DispatchQueue.main.async {
+                        self.isRunning = false
+                        self.listeningPort = 0
+                    }
+                    // 若复用旧端口失败，立即回退到系统随机端口，防止后台唤醒后代理彻底失联
+                    if allowPreferredPort && tryPort > 0 {
+                        self.queue.async { [weak self] in
+                            self?.startListenerLocked(allowPreferredPort: false)
+                        }
+                    }
+                case .cancelled:
                     self.lock.lock()
                     self.currentPort = 0
                     self.lock.unlock()
@@ -170,6 +202,10 @@ final class LocalHLSProxy: ObservableObject {
             self.listener = newListener
             newListener.start(queue: queue)
         } catch {
+            if allowPreferredPort && tryPort > 0 {
+                startListenerLocked(allowPreferredPort: false)
+                return
+            }
             DispatchQueue.main.async {
                 self.isRunning = false
                 self.listeningPort = 0
@@ -233,13 +269,13 @@ final class LocalHLSProxy: ObservableObject {
             cleanAds: cleanAds,
             proxySegments: proxySegments,
             sessionId: sessionId,
-            createdAt: Date()
+            lastAccessedAt: Date()
         )
 
         lock.lock()
         routes[token] = route
         if routes.count > maxStoredRoutes {
-            let sortedKeys = routes.sorted { $0.value.createdAt < $1.value.createdAt }.map(\.key)
+            let sortedKeys = routes.sorted { $0.value.lastAccessedAt < $1.value.lastAccessedAt }.map(\.key)
             let removeCount = routes.count - maxStoredRoutes
             for key in sortedKeys.prefix(removeCount) {
                 routes.removeValue(forKey: key)
@@ -253,7 +289,10 @@ final class LocalHLSProxy: ObservableObject {
     private func lookupRoute(token: String) -> ProxyRoute? {
         lock.lock()
         defer { lock.unlock() }
-        return routes[token]
+        guard var route = routes[token] else { return nil }
+        route.lastAccessedAt = Date()
+        routes[token] = route
+        return route
     }
 
     private func activePort() -> UInt16 {
@@ -387,7 +426,7 @@ final class LocalHLSProxy: ObservableObject {
                     cleanAds: clean,
                     proxySegments: false,
                     sessionId: sid,
-                    createdAt: Date()
+                    lastAccessedAt: Date()
                 )
             }
         }
@@ -773,7 +812,7 @@ final class LocalHLSProxy: ObservableObject {
         }
 
         let finalLines = cleanedResult.playlist.components(separatedBy: "\n").map { line -> String in
-            wrapSegmentLineForRetryProxy(line: line, route: route)
+            wrapSegmentLineForRetryProxy(line: line, baseURL: baseURL, route: route)
         }
         return RewriteResult(
             playlist: finalLines.joined(separator: "\n"),
@@ -828,12 +867,12 @@ final class LocalHLSProxy: ObservableObject {
         return "http://127.0.0.1:\(port)/seg?rt=\(route.token)&u=\(encoded)"
     }
 
-    private func wrapSegmentLineForRetryProxy(line: String, route: ProxyRoute) -> String {
+    private func wrapSegmentLineForRetryProxy(line: String, baseURL: URL, route: ProxyRoute) -> String {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return "" }
 
         if trimmed.hasPrefix("#EXT-X-KEY") || trimmed.hasPrefix("#EXT-X-MAP") {
-            return rewriteQuotedURI(in: trimmed, baseURL: route.targetURL) { absoluteURL in
+            return rewriteQuotedURI(in: trimmed, baseURL: baseURL) { absoluteURL in
                 makeLocalSegmentProxyURL(for: absoluteURL, route: route)
             }
         }

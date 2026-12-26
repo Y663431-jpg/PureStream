@@ -14,6 +14,8 @@ struct FavoritesTabView: View {
 
     @State private var segment: LibrarySegment = .favorites
     @State private var showClearHistoryConfirm: Bool = false
+    @State private var selectedVodForDetail: VodItem?
+    @State private var pendingPlayback: PlaybackRequest?
 
     private let columns = [
         GridItem(.flexible(), spacing: 12),
@@ -63,6 +65,23 @@ struct FavoritesTabView: View {
                 }
                 Button("取消", role: .cancel) {}
             }
+            .sheet(item: $selectedVodForDetail, onDismiss: {
+                if let next = pendingPlayback {
+                    pendingPlayback = nil
+                    onPlay(next)
+                }
+            }) { vod in
+                VodDetailSheet(vod: vod) { sourceIndex, episodeIndex, position in
+                    pendingPlayback = .vod(
+                        vod,
+                        sourceIndex: sourceIndex,
+                        episodeIndex: episodeIndex,
+                        positionSeconds: position
+                    )
+                    selectedVodForDetail = nil
+                }
+                .presentationDetents([.medium, .large])
+            }
         }
     }
 
@@ -83,6 +102,9 @@ struct FavoritesTabView: View {
                             onTap: {
                                 playFavorite(item)
                             },
+                            onShowDetail: item.vodItem != nil ? {
+                                selectedVodForDetail = item.vodItem
+                            } : nil,
                             onRemove: {
                                 libraryManager.removeFavorite(id: item.id)
                                 HapticManager.shared.impact()
@@ -132,7 +154,7 @@ struct FavoritesTabView: View {
                                     .lineLimit(1)
 
                                 HStack(spacing: 6) {
-                                    Text(record.kind == .live ? "直播" : "续看：\(record.episodeTitle)")
+                                    Text(historyProgressSubtitle(for: record))
                                         .font(.caption)
                                         .foregroundStyle(PureTheme.accent)
                                         .lineLimit(1)
@@ -141,6 +163,12 @@ struct FavoritesTabView: View {
                                     Text(Self.relativeTime(record.watchedAt))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                }
+
+                                if record.kind == .vod && record.progressRatio > 0.01 {
+                                    ProgressView(value: record.progressRatio)
+                                        .tint(PureTheme.accent)
+                                        .scaleEffect(x: 1, y: 0.7, anchor: .center)
                                 }
                             }
 
@@ -184,11 +212,30 @@ struct FavoritesTabView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func historyProgressSubtitle(for record: HistoryRecord) -> String {
+        if record.kind == .live {
+            return "直播"
+        }
+        if record.playbackPosition >= 5 {
+            return "续看：\(record.episodeTitle) · \(LibraryManager.formatTime(record.playbackPosition))"
+        }
+        return "续看：\(record.episodeTitle)"
+    }
+
     private func playFavorite(_ item: FavoriteItem) {
         if let channel = item.liveChannel {
             onPlay(.live(channel))
         } else if let vod = item.vodItem {
-            onPlay(.vod(vod, sourceIndex: 0, episodeIndex: 0))
+            if let record = libraryManager.historyRecord(forVod: vod) {
+                onPlay(.vod(
+                    vod,
+                    sourceIndex: record.sourceIndex,
+                    episodeIndex: record.episodeIndex,
+                    positionSeconds: record.playbackPosition
+                ))
+            } else {
+                onPlay(.vod(vod, sourceIndex: 0, episodeIndex: 0))
+            }
         }
     }
 
@@ -196,7 +243,12 @@ struct FavoritesTabView: View {
         if let channel = record.liveChannel {
             onPlay(.live(channel))
         } else if let vod = record.vodItem {
-            onPlay(.vod(vod, sourceIndex: record.sourceIndex, episodeIndex: record.episodeIndex))
+            onPlay(.vod(
+                vod,
+                sourceIndex: record.sourceIndex,
+                episodeIndex: record.episodeIndex,
+                positionSeconds: record.playbackPosition
+            ))
         }
     }
 
@@ -213,6 +265,7 @@ struct FavoritesTabView: View {
 private struct FavoriteGridCard: View {
     let item: FavoriteItem
     let onTap: () -> Void
+    let onShowDetail: (() -> Void)?
     let onRemove: () -> Void
 
     private var subtitleText: String {
@@ -272,6 +325,13 @@ private struct FavoriteGridCard: View {
                 onTap()
             } label: {
                 Label("立即播放", systemImage: "play.fill")
+            }
+            if let onShowDetail {
+                Button {
+                    onShowDetail()
+                } label: {
+                    Label("详情与选集", systemImage: "list.bullet.rectangle")
+                }
             }
             Button(role: .destructive) {
                 onRemove()
