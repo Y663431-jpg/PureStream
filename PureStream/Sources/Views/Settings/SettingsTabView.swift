@@ -159,7 +159,7 @@ struct SettingsTabView: View {
                             Text("版本")
                                 .foregroundStyle(.primary)
                             Spacer()
-                            Text("PureStream 1.0.0（纯单机本地版）")
+                            Text("清流 1.0.0（纯单机本地版）")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

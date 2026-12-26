@@ -88,7 +88,7 @@ final class AppLockManager: ObservableObject {
         context.localizedCancelTitle = "取消"
         context.localizedFallbackTitle = "使用设备密码"
 
-        let reason = "验证身份以解锁 PureStream"
+        let reason = "验证身份以解锁 清流"
         var authError: NSError?
 
         let policy: LAPolicy

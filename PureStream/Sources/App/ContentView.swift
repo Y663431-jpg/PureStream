@@ -96,7 +96,7 @@ struct ContentView: View {
                     .foregroundStyle(.primary)
 
                 VStack(spacing: 6) {
-                    Text("PureStream 已锁定")
+                    Text("清流 已锁定")
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(.primary)
                     Text("已启用隐私保护，验证身份后继续")
